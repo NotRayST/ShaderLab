@@ -9,8 +9,10 @@
 #include "status_bar.h"
 #include "../erase_tool.h"
 #include "../resource.h"
+#include "../reshade_addon_host.h"
 
 #include <windowsx.h>
+#include <imgui_internal.h>
 #include <backends/imgui_impl_win32.h>
 #include <backends/imgui_impl_dx11.h>
 #include <algorithm>
@@ -96,6 +98,7 @@ bool GuiManager::initialize(HWND hwnd, ID3D11Device *device, ID3D11DeviceContext
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     io.IniFilename = nullptr; // Stateless / clean startup
 
@@ -150,6 +153,8 @@ void GuiManager::mark_active_document_dirty() {
 
 void GuiManager::set_active_tool(ActiveTool tool) {
     const ActiveTool prev = m_active_tool;
+    m_inspector_force_shaders = false;
+    m_inspector_force_tool = false;
     m_active_tool = tool;
     m_erase_active = (tool == ActiveTool::AiInpaint);
     m_before_after = (tool == ActiveTool::Split);
@@ -236,7 +241,36 @@ void GuiManager::cancel_crop_tool() {
     set_active_tool(ActiveTool::Hand);
 }
 
-void GuiManager::apply_rotation_delta(float new_angle_deg) {
+void GuiManager::notify_before_edit(const std::string &action, const std::string &coalesce_key) {
+    if (on_before_edit) {
+        on_before_edit(action, coalesce_key);
+    }
+}
+
+void GuiManager::notify_end_edit_gesture() {
+    if (on_end_edit_gesture) {
+        on_end_edit_gesture();
+    }
+}
+
+void GuiManager::request_undo() {
+    if (on_undo) {
+        on_undo();
+    } else if (m_active_tool == ActiveTool::AiInpaint || EraseTool::get().can_undo_stroke()) {
+        undo_erase_stroke();
+    }
+}
+
+void GuiManager::request_redo() {
+    if (on_redo) {
+        on_redo();
+    } else if (m_active_tool == ActiveTool::AiInpaint || EraseTool::get().can_redo_stroke()) {
+        redo_erase_stroke();
+    }
+}
+
+void GuiManager::apply_rotation_delta(float new_angle_deg, const std::string &action, const std::string &coalesce_key) {
+    notify_before_edit(action, coalesce_key);
     const float normalized_360 = HorizonAlignState::normalize_angle_360(new_angle_deg);
     m_target_viewport_angle = normalized_360;
     m_last_angle = normalized_360;
@@ -248,10 +282,11 @@ void GuiManager::apply_rotation_delta(float new_angle_deg) {
     mark_active_document_dirty();
 }
 
-void GuiManager::nudge_active_layer(float dx, float dy) {
+void GuiManager::nudge_active_layer(float dx, float dy, const std::string &coalesce_key) {
     if (m_active_layer_view.lock_position) return;
     if (std::abs(dx) < 1e-6f && std::abs(dy) < 1e-6f) return;
 
+    notify_before_edit("Move Layer", coalesce_key);
     m_active_layer_view.offset_x += dx;
     m_active_layer_view.offset_y += dy;
     m_pending_move_dx += dx;
@@ -480,6 +515,28 @@ GuiManager::CursorHitState GuiManager::compute_cursor_hit_state(POINT pt) const 
 
     hit.in_canvas = (pt.x > hit.viewable_x + 4.0f && pt.x < (hit.viewable_x + hit.viewable_w) - 4.0f && in_vert);
     hit.popup_open = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    bool over_floating_imgui = false;
+    if (ImGuiContext *g = ImGui::GetCurrentContext()) {
+        if (g->MovingWindow != nullptr || g->ActiveId != 0) {
+            over_floating_imgui = true;
+        } else {
+            const ImVec2 fpt(static_cast<float>(pt.x), static_cast<float>(pt.y));
+            for (ImGuiWindow *win : g->Windows) {
+                if (!win || !win->WasActive || win->Hidden) continue;
+                if (win->Flags & ImGuiWindowFlags_NoInputs) continue;
+                if (win->Rect().Contains(fpt)) {
+                    over_floating_imgui = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (over_floating_imgui || hit.popup_open) {
+        hit.in_canvas = false;
+        hit.near_split_line = false;
+        hit.near_left_splitter = false;
+        hit.near_right_splitter = false;
+    }
     hit.in_client = PtInRect(&client_rc, pt) != FALSE;
     hit.crop_handle = (hit.in_canvas && m_active_tool == ActiveTool::Crop)
         ? hit_test_crop_handle(static_cast<float>(pt.x), static_cast<float>(pt.y))
@@ -716,6 +773,8 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
             self->vp_set_space_pan(false);
         } else if (wParam == 'D' || wParam == 'd') {
             self->m_depth_key_held = false;
+        } else if (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN) {
+            self->notify_end_edit_gesture();
         }
         ImGui_ImplWin32_WndProcHandler(self->m_hwnd, msg, wParam, lParam);
         if (wParam == VK_SPACE || wParam == 'D' || wParam == 'd') {
@@ -758,6 +817,12 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 self->toggle_panels_hidden();
                 sync_hover_cursor();
                 return true;
+            } else if (wParam == 'N' && ctrl && !shift && !alt) {
+                self->open_new_image_modal();
+                return true;
+            } else if (wParam == 'O' && ctrl && !shift && !alt) {
+                self->m_req_open_image_dialog = true;
+                return true;
             } else if (wParam == 'S' && ctrl && !shift && !alt) {
                 self->m_req_save_project = true;
                 return true;
@@ -771,8 +836,7 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 self->m_req_export_image_as = true;
                 return true;
             } else if (wParam == VK_OEM_COMMA && ctrl && !alt) {
-                self->select_right_panel_tab(5);
-                self->m_req_open_prefs = true;
+                self->open_prefs_modal();
                 return true;
             } else if (wParam == 'V' && !ctrl && !alt) {
                 self->set_active_tool(ActiveTool::Move);
@@ -815,13 +879,13 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
             } else if (wParam == VK_OEM_5 && !ctrl) {
                 self->m_master_bypass = !self->m_master_bypass;
                 return true;
-            } else if (wParam == '0' && ctrl) {
+            } else if ((wParam == '0' || wParam == VK_NUMPAD0) && ctrl) {
                 self->m_req_fit_view = true;
                 return true;
-            } else if (wParam == '1' && ctrl) {
+            } else if ((wParam == '1' || wParam == VK_NUMPAD1) && ctrl) {
                 self->m_req_100_view = true;
                 return true;
-            } else if (wParam == '2' && ctrl) {
+            } else if ((wParam == '2' || wParam == VK_NUMPAD2) && ctrl) {
                 self->m_req_200_view = true;
                 return true;
             } else if ((wParam == VK_OEM_PLUS || wParam == VK_ADD) && ctrl) {
@@ -834,6 +898,7 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 self->m_show_shortcuts_dialog = true;
                 return true;
             } else if (wParam == VK_F5) {
+                self->m_req_reload_shaders = true;
                 self->m_effects.clear();
                 add_sample_effects(self->m_effects);
                 for (auto &fx : self->m_effects) {
@@ -854,18 +919,16 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
             } else if (self->m_active_tool == ActiveTool::Move && !ctrl && !alt &&
                        (wParam == VK_LEFT || wParam == VK_RIGHT || wParam == VK_UP || wParam == VK_DOWN)) {
                 const float step = shift ? 10.0f : 1.0f;
-                if (wParam == VK_LEFT)  self->nudge_active_layer(-step, 0.0f);
-                if (wParam == VK_RIGHT) self->nudge_active_layer(+step, 0.0f);
-                if (wParam == VK_UP)    self->nudge_active_layer(0.0f, -step);
-                if (wParam == VK_DOWN)  self->nudge_active_layer(0.0f, +step);
+                if (wParam == VK_LEFT)  self->nudge_active_layer(-step, 0.0f, "move_nudge");
+                if (wParam == VK_RIGHT) self->nudge_active_layer(+step, 0.0f, "move_nudge");
+                if (wParam == VK_UP)    self->nudge_active_layer(0.0f, -step, "move_nudge");
+                if (wParam == VK_DOWN)  self->nudge_active_layer(0.0f, +step, "move_nudge");
                 return true;
-            } else if (wParam == 'Z' && ctrl && !shift &&
-                       (self->m_active_tool == ActiveTool::AiInpaint || EraseTool::get().can_undo_stroke())) {
-                self->undo_erase_stroke();
+            } else if (wParam == 'Z' && ctrl && !shift && !alt) {
+                self->request_undo();
                 return true;
-            } else if (((wParam == 'Y' && ctrl) || (wParam == 'Z' && ctrl && shift)) &&
-                       (self->m_active_tool == ActiveTool::AiInpaint || EraseTool::get().can_redo_stroke())) {
-                self->redo_erase_stroke();
+            } else if (((wParam == 'Y' && ctrl && !shift) || (wParam == 'Z' && ctrl && shift)) && !alt) {
+                self->request_redo();
                 return true;
             } else if (wParam == VK_RETURN && !ctrl && !shift && !alt) {
                 if (self->m_active_tool == ActiveTool::Crop) {
@@ -887,6 +950,7 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 }
                 const bool has_mask = !self->m_erase_strokes.empty() || EraseTool::get().has_mask_edits();
                 if (self->m_active_tool == ActiveTool::AiInpaint && has_mask) {
+                    self->notify_before_edit("Clear Mask");
                     self->clear_erase_strokes();
                     self->m_req_clear_mask = true;
                     return true;
@@ -897,6 +961,7 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                     return true;
                 }
                 if (has_mask) {
+                    self->notify_before_edit("Clear Mask");
                     self->clear_erase_strokes();
                     self->m_req_clear_mask = true;
                     return true;
@@ -904,7 +969,7 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
             }
         }
 
-        if (!io.WantTextInput && !hit.popup_open) {
+        if (!io.WantTextInput && !io.WantCaptureKeyboard && !hit.popup_open) {
             if (self->vp_handle_input(msg, wParam, lParam)) {
                 sync_hover_cursor();
                 return true;
@@ -1079,13 +1144,14 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
             } else {
                 self->m_move_locked_axis = 0;
             }
-            self->nudge_active_layer(dx, dy);
+            self->nudge_active_layer(dx, dy, "move_drag");
             self->apply_cursor_for_state(hit);
             return true;
         }
         if (msg == WM_LBUTTONUP) {
             self->m_is_dragging_move = false;
             self->m_move_locked_axis = 0;
+            self->notify_end_edit_gesture();
             self->end_capture();
             self->apply_cursor_for_state(hit);
             return true;
@@ -1223,6 +1289,7 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 self->m_is_right_click_subtract = is_right_down;
                 const bool is_sub = self->m_erase_subtract || is_right_down ||
                                     ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+                self->notify_before_edit(is_sub ? "Subtract Mask Stroke" : "Paint Mask Stroke");
                 self->begin_capture();
                 self->m_is_painting_mask = true;
                 self->push_erase_undo();
@@ -1288,6 +1355,7 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                     float doc_x = 0.0f, doc_y = 0.0f;
                     self->screen_to_doc_px(static_cast<float>(pt.x), static_cast<float>(pt.y), doc_x, doc_y);
                     const ImVec2 local_pt(doc_x - pv.offset_x, doc_y - pv.offset_y);
+                    self->notify_before_edit("Raster Erase");
                     self->begin_capture();
                     self->m_is_raster_erasing = true;
                     self->m_last_raster_erase_px = local_pt;
@@ -1455,11 +1523,14 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
             ImGui::TextUnformatted("X:");
             ImGui::SameLine(0.0f, 4.0f);
 
-            float ox = m_active_layer_view.offset_x;
-            float oy = m_active_layer_view.offset_y;
+            float prev_ox = m_active_layer_view.offset_x;
+            float ox = prev_ox;
+            float prev_oy = m_active_layer_view.offset_y;
+            float oy = prev_oy;
             ImGui::SetNextItemWidth(76.0f);
             ImGui::BeginDisabled(m_active_layer_view.lock_position);
             if (ImGui::DragFloat("##move_x", &ox, 1.0f, -8192.0f, 8192.0f, "%.1f px")) {
+                notify_before_edit("Move Layer", "move_drag_x");
                 m_active_layer_view.offset_x = ox;
                 m_has_pending_abs_offset = true;
                 m_pending_abs_offset_x = ox;
@@ -1474,6 +1545,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
             ImGui::SameLine(0.0f, 4.0f);
             ImGui::SetNextItemWidth(76.0f);
             if (ImGui::DragFloat("##move_y", &oy, 1.0f, -8192.0f, 8192.0f, "%.1f px")) {
+                notify_before_edit("Move Layer", "move_drag_y");
                 m_active_layer_view.offset_y = oy;
                 m_has_pending_abs_offset = true;
                 m_pending_abs_offset_x = ox;
@@ -1485,6 +1557,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
 
             ImGui::SameLine();
             if (ImGui::SmallButton("Center Layer")) {
+                notify_before_edit("Center Layer");
                 m_active_layer_view.offset_x = 0.0f;
                 m_active_layer_view.offset_y = 0.0f;
                 m_req_center_layer = true;
@@ -1517,25 +1590,26 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
             float fine_angle = HorizonAlignState::normalize_angle_signed180(m_last_angle - base_quad);
             ImGui::SetNextItemWidth(135.0f);
             if (ImGui::SliderFloat("##rot_angle", &fine_angle, -45.0f, 45.0f, "%.2f deg")) {
-                apply_rotation_delta(base_quad + fine_angle);
+                apply_rotation_delta(base_quad + fine_angle, "Rotate", "rot_slider_top");
             }
             m_is_dragging_angle_slider = ImGui::IsItemActive();
             register_dom_last_item("rot_slider_angle", "Angle", "slider", m_is_dragging_angle_slider, true);
 
             ImGui::SameLine();
             if (ImGui::SmallButton("90 CCW")) {
-                apply_rotation_delta(m_last_angle - 90.0f);
+                apply_rotation_delta(m_last_angle - 90.0f, "Rotate 90 CCW");
             }
             register_dom_last_item("rot_btn_ccw90", "90 CCW", "button", false, true);
 
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::SmallButton("90 CW")) {
-                apply_rotation_delta(m_last_angle + 90.0f);
+                apply_rotation_delta(m_last_angle + 90.0f, "Rotate 90 CW");
             }
             register_dom_last_item("rot_btn_cw90", "90 CW", "button", false, true);
 
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::SmallButton("Flip H")) {
+                notify_before_edit("Flip Horizontal");
                 m_horizon_state.flip_horizontal = !m_horizon_state.flip_horizontal;
                 m_req_flip_horizontal = true;
                 if (on_flip_layer) on_flip_layer(true, false);
@@ -1545,6 +1619,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
 
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::SmallButton("Flip V")) {
+                notify_before_edit("Flip Vertical");
                 m_horizon_state.flip_vertical = !m_horizon_state.flip_vertical;
                 m_req_flip_vertical = true;
                 if (on_flip_layer) on_flip_layer(false, true);
@@ -1554,9 +1629,9 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
 
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::SmallButton("Reset")) {
+                apply_rotation_delta(0.0f, "Reset Rotation");
                 m_horizon_state.flip_horizontal = false;
                 m_horizon_state.flip_vertical = false;
-                apply_rotation_delta(0.0f);
             }
             register_dom_last_item("rot_btn_reset", "Reset", "button", false, true);
 
@@ -1694,6 +1769,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
 
             ImGui::SameLine();
             if (ImGui::SmallButton("Clear")) {
+                notify_before_edit("Clear Mask");
                 clear_erase_strokes();
                 m_req_clear_mask = true;
             }
@@ -1810,8 +1886,9 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         render_left_panel(*this, toolbar_w, full_body_y, left_w, full_body_h);
     }
 
+    (void)tab_bar_h;
+    (void)context_bar_h;
     render_tab_bar(*this, viewable_x, menu_height, viewable_w);
-    render_tool_options_bar(viewable_x, menu_height + tab_bar_h, viewable_w, context_bar_h, img_w, img_h);
 
     render_center_canvas(*this, viewable_x, canvas_y, viewable_w, canvas_h, img_w, img_h, zoom_level, pan_x, pan_y);
 
@@ -1822,6 +1899,124 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
     render_bottom_status_bar(*this, total_h - status_bar_h, total_w, status_bar_h, img_w, img_h, zoom_level, pan_x, pan_y);
 
     render_menu_bar(*this);
+
+    if (m_req_open_image_dialog) {
+        m_req_open_image_dialog = false;
+        std::wstring path;
+        if (open_file_dialog(
+                m_hwnd,
+                L"Images & Projects (*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.shaderlab;*.slab)\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.shaderlab;*.slab\0"
+                L"ShaderLab Projects (*.shaderlab;*.slab)\0*.shaderlab;*.slab\0"
+                L"Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.tga)\0*.png;*.jpg;*.jpeg;*.bmp;*.tga\0"
+                L"All Files (*.*)\0*.*\0",
+                path)) {
+            m_req_open_image = true;
+            m_open_image_path = path;
+        }
+    }
+
+    shaderlab::ReShadeAddonHost::get().dispatch_overlay_events();
+    shaderlab::ReShadeAddonHost::get().render_floating_addon_windows();
+
+    if (m_show_new_image_modal) {
+        ImGui::OpenPopup("New Blank Image");
+        m_show_new_image_modal = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(340.0f, 0.0f), ImGuiCond_FirstUseEver);
+    bool new_img_open = true;
+    if (ImGui::BeginPopupModal("New Blank Image", &new_img_open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+        static char s_new_name[128] = "Untitled";
+        static int s_new_w = 1920;
+        static int s_new_h = 1080;
+        static int s_bg_mode = 0; // 0=Transparent, 1=White, 2=Black, 3=Custom
+        static float s_custom_col[4] = { 0.15f, 0.15f, 0.16f, 1.0f };
+
+        ImGui::TextUnformatted("Name");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputText("##new_img_name", s_new_name, sizeof(s_new_name));
+
+        ImGui::Spacing();
+        float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        ImGui::BeginGroup();
+        ImGui::TextUnformatted("Width (px)");
+        ImGui::SetNextItemWidth(half_w);
+        ImGui::InputInt("##new_img_w", &s_new_w, 0, 0);
+        ImGui::EndGroup();
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        ImGui::TextUnformatted("Height (px)");
+        ImGui::SetNextItemWidth(half_w);
+        ImGui::InputInt("##new_img_h", &s_new_h, 0, 0);
+        ImGui::EndGroup();
+
+        s_new_w = std::clamp(s_new_w, 16, 16384);
+        s_new_h = std::clamp(s_new_h, 16, 16384);
+
+        if (ImGui::SmallButton("1920x1080")) { s_new_w = 1920; s_new_h = 1080; }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton("2560x1440")) { s_new_w = 2560; s_new_h = 1440; }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton("3840x2160")) { s_new_w = 3840; s_new_h = 2160; }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton("1080x1080")) { s_new_w = 1080; s_new_h = 1080; }
+
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Background");
+        const char *bg_modes[] = { "Transparent", "White", "Black", "Custom Color" };
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::Combo("##new_img_bg", &s_bg_mode, bg_modes, IM_ARRAYSIZE(bg_modes));
+        if (s_bg_mode == 3) {
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::ColorEdit4("##new_img_col", s_custom_col, ImGuiColorEditFlags_AlphaBar);
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (ImGui::Button("Create", ImVec2(half_w, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+            m_new_blank_image_req.name = (s_new_name[0] != '\0') ? std::string(s_new_name) : "Untitled";
+            m_new_blank_image_req.width = static_cast<uint32_t>(s_new_w);
+            m_new_blank_image_req.height = static_cast<uint32_t>(s_new_h);
+            if (s_bg_mode == 0) {
+                m_new_blank_image_req.bg_rgba[0] = 0.0f; m_new_blank_image_req.bg_rgba[1] = 0.0f;
+                m_new_blank_image_req.bg_rgba[2] = 0.0f; m_new_blank_image_req.bg_rgba[3] = 0.0f;
+            } else if (s_bg_mode == 1) {
+                m_new_blank_image_req.bg_rgba[0] = 1.0f; m_new_blank_image_req.bg_rgba[1] = 1.0f;
+                m_new_blank_image_req.bg_rgba[2] = 1.0f; m_new_blank_image_req.bg_rgba[3] = 1.0f;
+            } else if (s_bg_mode == 2) {
+                m_new_blank_image_req.bg_rgba[0] = 0.0f; m_new_blank_image_req.bg_rgba[1] = 0.0f;
+                m_new_blank_image_req.bg_rgba[2] = 0.0f; m_new_blank_image_req.bg_rgba[3] = 1.0f;
+            } else {
+                for (int c = 0; c < 4; ++c) m_new_blank_image_req.bg_rgba[c] = s_custom_col[c];
+            }
+            m_req_new_blank_image = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(half_w, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (m_show_prefs_modal) {
+        ImGui::OpenPopup("Preferences");
+        m_show_prefs_modal = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(480.0f, 580.0f), ImGuiCond_FirstUseEver);
+    bool prefs_modal_open = true;
+    if (ImGui::BeginPopupModal("Preferences", &prefs_modal_open, ImGuiWindowFlags_NoCollapse)) {
+        if (render_prefs_tab_fn) {
+            render_prefs_tab_fn();
+        } else {
+            ImGui::TextDisabled("Preferences unavailable.");
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 
     if (render_exit_modal_fn) {
         render_exit_modal_fn();
@@ -1893,6 +2088,9 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
 
 void GuiManager::end_frame() {
     if (!m_initialized) return;
+    if (!ImGui::IsAnyItemActive() && !has_active_drag() && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        notify_end_edit_gesture();
+    }
     if (m_cursor_in_client || has_active_drag()) {
         apply_cursor_for_state(compute_cursor_hit_state(m_last_mouse_pt));
     }
@@ -1963,6 +2161,7 @@ void GuiManager::simulate_canvas_mouse(float x, float y, int act) {
 
         bool finished_non_sub_stroke = false;
         if (act == 2 || act == 4) { // Left Down (2) or Right Down (4)
+            notify_before_edit(is_sub ? "Subtract Mask Stroke" : "Paint Mask Stroke");
             m_is_painting_mask = true;
             push_erase_undo();
             tool.push_undo();
@@ -1976,6 +2175,7 @@ void GuiManager::simulate_canvas_mouse(float x, float y, int act) {
                 m_current_stroke.push_back(ImVec2(uv_x, uv_y));
             }
         } else if (act == 1 || act == 6) { // Left Click (1) or Right Click (6)
+            notify_before_edit(is_sub ? "Subtract Mask Stroke" : "Paint Mask Stroke");
             m_is_painting_mask = false;
             m_is_right_click_subtract = false;
             m_last_paint_px = ImVec2(-1.0f, -1.0f);
@@ -2062,10 +2262,11 @@ void GuiManager::simulate_canvas_mouse(float x, float y, int act) {
             m_move_drag_last_screen = ImVec2(x, y);
             const float dx = (dsx * cos_a + dsy * sin_a) / eff_zoom;
             const float dy = (-dsx * sin_a + dsy * cos_a) / eff_zoom;
-            nudge_active_layer(dx, dy);
+            nudge_active_layer(dx, dy, "move_drag");
         } else if (act == 3 && m_is_dragging_move) {
             m_is_dragging_move = false;
             m_move_locked_axis = 0;
+            notify_end_edit_gesture();
         }
         return;
     }
@@ -2081,6 +2282,7 @@ void GuiManager::simulate_canvas_mouse(float x, float y, int act) {
         screen_to_doc_px(x, y, doc_x, doc_y);
         const ImVec2 local_pt(doc_x - pv.offset_x, doc_y - pv.offset_y);
         if (act == 2 || act == 1) {
+            notify_before_edit("Raster Erase");
             m_is_raster_erasing = (act == 2);
             m_last_raster_erase_px = local_pt;
             m_raster_eraser.begin_stroke(*pv.rgba_pixels, pv.width, pv.height);
@@ -2240,9 +2442,10 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
     }
 
     // Rotate Tool Options
-    if (id_or_label == "rot_btn_ccw90") { apply_rotation_delta(m_last_angle - 90.0f); return true; }
-    if (id_or_label == "rot_btn_cw90") { apply_rotation_delta(m_last_angle + 90.0f); return true; }
+    if (id_or_label == "rot_btn_ccw90") { apply_rotation_delta(m_last_angle - 90.0f, "Rotate 90 CCW"); return true; }
+    if (id_or_label == "rot_btn_cw90") { apply_rotation_delta(m_last_angle + 90.0f, "Rotate 90 CW"); return true; }
     if (id_or_label == "rot_btn_flip_h") {
+        notify_before_edit("Flip Horizontal");
         m_horizon_state.flip_horizontal = !m_horizon_state.flip_horizontal;
         m_req_flip_horizontal = true;
         if (on_flip_layer) on_flip_layer(true, false);
@@ -2250,6 +2453,7 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
         return true;
     }
     if (id_or_label == "rot_btn_flip_v") {
+        notify_before_edit("Flip Vertical");
         m_horizon_state.flip_vertical = !m_horizon_state.flip_vertical;
         m_req_flip_vertical = true;
         if (on_flip_layer) on_flip_layer(false, true);
@@ -2257,9 +2461,9 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
         return true;
     }
     if (id_or_label == "rot_btn_reset") {
+        apply_rotation_delta(0.0f, "Reset Rotation");
         m_horizon_state.flip_horizontal = false;
         m_horizon_state.flip_vertical = false;
-        apply_rotation_delta(0.0f);
         return true;
     }
     if (id_or_label == "rot_chk_constrain") {
@@ -2273,6 +2477,7 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
     // Move Tool Options
     if (id_or_label == "move_btn_center") {
         if (!m_active_layer_view.lock_position) {
+            notify_before_edit("Center Layer");
             m_active_layer_view.offset_x = 0.0f;
             m_active_layer_view.offset_y = 0.0f;
             m_req_center_layer = true;
@@ -2350,9 +2555,11 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
         m_static_zoom = !m_static_zoom;
         return true;
     }
-    if (id_or_label == "opt_undo" || id_or_label == "erase_btn_undo") { undo_erase_stroke(); return true; }
-    if (id_or_label == "opt_redo") { redo_erase_stroke(); return true; }
+    if (id_or_label == "opt_undo" || id_or_label == "menu_edit_undo") { request_undo(); return true; }
+    if (id_or_label == "erase_btn_undo") { undo_erase_stroke(); return true; }
+    if (id_or_label == "opt_redo" || id_or_label == "menu_edit_redo") { request_redo(); return true; }
     if (id_or_label == "opt_clear" || id_or_label == "erase_btn_clear") {
+        notify_before_edit("Clear Mask");
         clear_erase_strokes();
         m_req_clear_mask = true;
         return true;
@@ -2379,6 +2586,7 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
     if (id_or_label == "close_tab" || id_or_label == "tab_close") { request_close_active_tab(); return true; }
     if (id_or_label == "btn_move_up") {
         if (m_selected_effect_idx > 0 && m_selected_effect_idx < static_cast<int>(m_effects.size())) {
+            notify_before_edit("Move Shader Up");
             std::swap(m_effects[m_selected_effect_idx], m_effects[m_selected_effect_idx - 1]);
             m_selected_effect_idx--;
             return true;
@@ -2386,6 +2594,7 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
     }
     if (id_or_label == "btn_move_down") {
         if (m_selected_effect_idx >= 0 && m_selected_effect_idx + 1 < static_cast<int>(m_effects.size())) {
+            notify_before_edit("Move Shader Down");
             std::swap(m_effects[m_selected_effect_idx], m_effects[m_selected_effect_idx + 1]);
             m_selected_effect_idx++;
             return true;
@@ -2404,6 +2613,7 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
         try {
             const size_t idx = static_cast<size_t>(std::stoul(id_or_label.substr(16)));
             if (idx < m_effects.size()) {
+                notify_before_edit((m_effects[idx].enabled ? "Disable " : "Enable ") + m_effects[idx].name);
                 m_effects[idx].enabled = !m_effects[idx].enabled;
                 return true;
             }

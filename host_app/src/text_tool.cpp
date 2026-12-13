@@ -891,50 +891,98 @@ void TextToolEngine::render_text_tab(
         }
     }
 
-    // Style toggles: Bold / Italic / Underline / Strikethrough
-    auto toggle_btn = [&](const char *label, const char *dom_id, bool &flag) {
+    // Style toggles: Bold / Italic / Underline / Strikethrough (drawn vector icons)
+    auto toggle_icon_btn = [&](const char *imgui_id, const char *tooltip, const char *dom_id, bool &flag, int kind) {
         if (flag) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.78f, 1.0f));
-        if (ImGui::Button(label, ImVec2(32.0f, 24.0f))) {
+        if (ImGui::Button(imgui_id, ImVec2(28.0f, 24.0f))) {
             flag = !flag;
             changed = true;
         }
         if (flag) ImGui::PopStyleColor();
-        gui.register_dom_last_item(dom_id, label, "toggle", flag, true);
+        gui.register_dom_last_item(dom_id, tooltip, "toggle", flag, true);
+
+        const ImVec2 p0 = ImGui::GetItemRectMin();
+        const ImVec2 p1 = ImGui::GetItemRectMax();
+        const float cx = std::floor((p0.x + p1.x) * 0.5f) + 0.5f;
+        const float cy = std::floor((p0.y + p1.y) * 0.5f) + 0.5f;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImU32 ic = flag ? IM_COL32(255, 255, 255, 255) : IM_COL32(215, 218, 224, 240);
+        if (kind == 0) {
+            // Bold 'B'
+            dl->AddLine(ImVec2(cx - 3.5f, cy - 5.5f), ImVec2(cx - 3.5f, cy + 5.5f), ic, 2.2f);
+            const ImVec2 top_b[] = { ImVec2(cx - 3.5f, cy - 5.5f), ImVec2(cx + 1.5f, cy - 5.5f), ImVec2(cx + 3.0f, cy - 3.5f), ImVec2(cx + 3.0f, cy - 1.5f), ImVec2(cx + 1.5f, cy), ImVec2(cx - 3.5f, cy) };
+            const ImVec2 bot_b[] = { ImVec2(cx - 3.5f, cy), ImVec2(cx + 2.0f, cy), ImVec2(cx + 3.5f, cy + 2.0f), ImVec2(cx + 3.5f, cy + 4.0f), ImVec2(cx + 2.0f, cy + 5.5f), ImVec2(cx - 3.5f, cy + 5.5f) };
+            dl->AddPolyline(top_b, 6, ic, ImDrawFlags_None, 2.0f);
+            dl->AddPolyline(bot_b, 6, ic, ImDrawFlags_None, 2.0f);
+        } else if (kind == 1) {
+            // Italic 'I'
+            dl->AddLine(ImVec2(cx - 1.0f, cy - 5.5f), ImVec2(cx + 4.0f, cy - 5.5f), ic, 1.5f);
+            dl->AddLine(ImVec2(cx + 1.5f, cy - 5.5f), ImVec2(cx - 1.5f, cy + 5.5f), ic, 1.6f);
+            dl->AddLine(ImVec2(cx - 4.0f, cy + 5.5f), ImVec2(cx + 1.0f, cy + 5.5f), ic, 1.5f);
+        } else if (kind == 2) {
+            // Underline 'U'
+            const ImVec2 u_pts[] = { ImVec2(cx - 3.5f, cy - 5.5f), ImVec2(cx - 3.5f, cy + 1.5f), ImVec2(cx - 1.5f, cy + 3.5f), ImVec2(cx + 1.5f, cy + 3.5f), ImVec2(cx + 3.5f, cy + 1.5f), ImVec2(cx + 3.5f, cy - 5.5f) };
+            dl->AddPolyline(u_pts, 6, ic, ImDrawFlags_None, 1.5f);
+            dl->AddLine(ImVec2(cx - 4.5f, cy + 6.0f), ImVec2(cx + 4.5f, cy + 6.0f), ic, 1.5f);
+        } else if (kind == 3) {
+            // Strikethrough 'S'
+            const ImVec2 s_pts[] = { ImVec2(cx + 3.5f, cy - 4.5f), ImVec2(cx + 1.5f, cy - 5.5f), ImVec2(cx - 2.0f, cy - 5.5f), ImVec2(cx - 3.5f, cy - 3.5f), ImVec2(cx - 2.0f, cy - 1.0f), ImVec2(cx + 2.0f, cy + 1.0f), ImVec2(cx + 3.5f, cy + 3.5f), ImVec2(cx + 2.0f, cy + 5.5f), ImVec2(cx - 2.0f, cy + 5.5f), ImVec2(cx - 3.5f, cy + 4.5f) };
+            dl->AddPolyline(s_pts, 10, ic, ImDrawFlags_None, 1.4f);
+            dl->AddLine(ImVec2(cx - 5.5f, cy), ImVec2(cx + 5.5f, cy), ic, 1.5f);
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", tooltip);
     };
 
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Style");
     ImGui::SameLine();
-    toggle_btn("B", "text_btn_bold", m_settings.font_bold);
-    ImGui::SameLine();
-    toggle_btn("I", "text_btn_italic", m_settings.font_italic);
-    ImGui::SameLine();
-    toggle_btn("U", "text_btn_underline", m_settings.font_underline);
-    ImGui::SameLine();
-    toggle_btn("S", "text_btn_strike", m_settings.font_strikethrough);
+    toggle_icon_btn("##style_bold", "Bold", "text_btn_bold", m_settings.font_bold, 0);
+    ImGui::SameLine(0.0f, 4.0f);
+    toggle_icon_btn("##style_italic", "Italic", "text_btn_italic", m_settings.font_italic, 1);
+    ImGui::SameLine(0.0f, 4.0f);
+    toggle_icon_btn("##style_underline", "Underline", "text_btn_underline", m_settings.font_underline, 2);
+    ImGui::SameLine(0.0f, 4.0f);
+    toggle_icon_btn("##style_strike", "Strikethrough", "text_btn_strike", m_settings.font_strikethrough, 3);
 
-    // Alignment toggles: Left / Center / Right / Justify
-    auto align_btn = [&](const char *label, const char *dom_id, int idx) {
+    // Alignment toggles: Left / Center / Right / Justify (drawn horizontal bar icons)
+    auto align_icon_btn = [&](const char *imgui_id, const char *tooltip, const char *dom_id, int idx) {
         bool active = (m_settings.text_align == idx);
         if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.78f, 1.0f));
-        if (ImGui::Button(label, ImVec2(38.0f, 24.0f))) {
+        if (ImGui::Button(imgui_id, ImVec2(28.0f, 24.0f))) {
             m_settings.text_align = idx;
             changed = true;
         }
         if (active) ImGui::PopStyleColor();
-        gui.register_dom_last_item(dom_id, label, "toggle", active, true);
+        gui.register_dom_last_item(dom_id, tooltip, "toggle", active, true);
+
+        const ImVec2 p0 = ImGui::GetItemRectMin();
+        const ImVec2 p1 = ImGui::GetItemRectMax();
+        const float cx = std::floor((p0.x + p1.x) * 0.5f) + 0.5f;
+        const float cy = std::floor((p0.y + p1.y) * 0.5f) + 0.5f;
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        const ImU32 ic = active ? IM_COL32(255, 255, 255, 255) : IM_COL32(215, 218, 224, 240);
+        const float widths[4] = { 12.0f, (idx == 3 ? 12.0f : 8.0f), 12.0f, (idx == 3 ? 12.0f : 7.0f) };
+        for (int row = 0; row < 4; ++row) {
+            float y = cy - 4.5f + static_cast<float>(row) * 3.0f;
+            float w = widths[row];
+            float x0 = cx - 6.0f;
+            if (idx == 1) x0 = cx - w * 0.5f;
+            else if (idx == 2) x0 = cx + 6.0f - w;
+            dl->AddLine(ImVec2(x0, y), ImVec2(x0 + w, y), ic, 1.5f);
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", tooltip);
     };
 
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted("Align");
     ImGui::SameLine();
-    align_btn("Left", "text_align_left", 0);
-    ImGui::SameLine();
-    align_btn("Ctr", "text_align_center", 1);
-    ImGui::SameLine();
-    align_btn("Rgt", "text_align_right", 2);
-    ImGui::SameLine();
-    align_btn("Just", "text_align_justify", 3);
+    align_icon_btn("##align_left", "Align Left", "text_align_left", 0);
+    ImGui::SameLine(0.0f, 4.0f);
+    align_icon_btn("##align_center", "Align Center", "text_align_center", 1);
+    ImGui::SameLine(0.0f, 4.0f);
+    align_icon_btn("##align_right", "Align Right", "text_align_right", 2);
+    ImGui::SameLine(0.0f, 4.0f);
+    align_icon_btn("##align_justify", "Justify", "text_align_justify", 3);
 
     ImGui::Spacing();
 

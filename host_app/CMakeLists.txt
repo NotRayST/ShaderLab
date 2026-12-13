@@ -3,6 +3,22 @@ project(host_app LANGUAGES CXX)
 
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-src/deps/imgui")
 
+set(RESHADEFX_SOURCES
+    ../third_party/reshade-src/source/effect_expression.cpp
+    ../third_party/reshade-src/source/effect_lexer.cpp
+    ../third_party/reshade-src/source/effect_parser_exp.cpp
+    ../third_party/reshade-src/source/effect_parser_stmt.cpp
+    ../third_party/reshade-src/source/effect_preprocessor.cpp
+    ../third_party/reshade-src/source/effect_symbol_table.cpp
+    ../third_party/reshade-src/source/effect_codegen_dxbc.cpp
+)
+if(MSVC)
+    set_source_files_properties(${RESHADEFX_SOURCES} PROPERTIES
+        COMPILE_OPTIONS "/Zc:char8_t-;/utf-8"
+        COMPILE_DEFINITIONS "_SILENCE_CXX20_U8PATH_DEPRECATION_WARNING"
+    )
+endif()
+
 set(HOST_SOURCES
     src/main.cpp
     src/gfx_device.h
@@ -35,6 +51,7 @@ set(HOST_SOURCES
     src/text_tool.cpp
     src/hlsl_parser.h
     src/hlsl_parser.cpp
+    ${RESHADEFX_SOURCES}
     src/GUI/types.h
     src/GUI/tool_requirements.h
     src/GUI/tool_requirements.cpp
@@ -64,6 +81,8 @@ set(HOST_SOURCES
     src/GUI/gui_manager.cpp
     src/effect_pipeline.h
     src/effect_pipeline.cpp
+    src/reshade_addon_host.h
+    src/reshade_addon_host.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp
@@ -110,6 +129,8 @@ target_include_directories(host_app PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../common
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/stb
     ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/miniz
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-src/source
     ${IMGUI_DIR}
     ${IMGUI_DIR}/backends
 )

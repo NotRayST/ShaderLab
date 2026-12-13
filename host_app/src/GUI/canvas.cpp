@@ -353,7 +353,7 @@ void render_center_canvas(GuiManager &gui, float left_offset, float top_offset,
         ImGui::SetNextWindowSize(ImVec2((std::min)(360.0f, canvas_width - 24.0f), 0.0f));
         constexpr ImGuiWindowFlags kEmptyFlags =
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-            ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings;
+            ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoFocusOnAppearing;
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
         if (ImGui::Begin("##CanvasEmptyOverlay", nullptr, kEmptyFlags)) {

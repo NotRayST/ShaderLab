@@ -77,6 +77,10 @@ struct ShaderLabUniform {
     std::string label;
     std::string tooltip;
     std::string category;
+    std::string ui_type; // "slider", "drag", "input", "combo", "radio", "color", "bool", "text"
+    std::string ui_text;
+    bool category_closed = false;
+    int vec_dim = 1;
     Type type = Type::Float;
     float min_val = 0.0f;
     float max_val = 1.0f;
@@ -93,6 +97,31 @@ struct ShaderLabUniform {
     int enum_selected = 0;
     int default_enum = 0;
 
+    bool is_default() const {
+        switch (type) {
+        case Type::Float:  return std::abs(float_val - default_float) <= 1e-5f;
+        case Type::Int:
+            if (vec_dim > 1) {
+                for (int i = 0; i < std::clamp(vec_dim, 1, 4); ++i) {
+                    if (std::abs(color_val[i] - default_color[i]) > 1e-5f) return false;
+                }
+                return true;
+            }
+            return int_val == default_int;
+        case Type::Bool:   return bool_val == default_bool;
+        case Type::Color3:
+        case Type::Color4: {
+            int n = (type == Type::Color4) ? 4 : (vec_dim >= 2 ? vec_dim : 3);
+            for (int i = 0; i < n; ++i) {
+                if (std::abs(color_val[i] - default_color[i]) > 1e-5f) return false;
+            }
+            return true;
+        }
+        case Type::Enum:   return enum_selected == default_enum;
+        }
+        return true;
+    }
+
     void reset_to_default() {
         float_val = default_float;
         int_val = default_int;
@@ -107,6 +136,9 @@ struct ShaderLabEffect {
     std::string file_path;
     std::string engine_type;
     bool enabled = true;
+    int pass_count = 0;
+    std::string compile_error;
+    std::vector<std::string> warnings;
     std::vector<ShaderLabUniform> uniforms;
 
     void reset_uniforms() {

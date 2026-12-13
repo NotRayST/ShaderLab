@@ -2,6 +2,8 @@
 #include "gui_manager.h"
 #include "theme.h"
 #include "../erase_tool.h"
+#include "../reshade_addon_host.h"
+#include <filesystem>
 #include <imgui.h>
 
 namespace gui {
@@ -9,6 +11,11 @@ namespace gui {
 void render_menu_bar(GuiManager &gui) {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
+            if (ImGui::MenuItem("New Blank Image...", "Ctrl+N")) {
+                gui.open_new_image_modal();
+            }
+            gui.register_dom_last_item("menu_file_new", "New Blank Image...", "menu_item");
+
             if (ImGui::MenuItem("Open Image or Project...", "Ctrl+O")) {
                 std::wstring path;
                 if (open_file_dialog(
@@ -95,17 +102,26 @@ void render_menu_bar(GuiManager &gui) {
         }
 
         if (ImGui::BeginMenu("Edit")) {
-            bool can_undo_erase = (gui.m_active_tool == ActiveTool::AiInpaint && !gui.m_erase_undo_stack.empty());
-            if (ImGui::MenuItem("Undo Mask Stroke", "Ctrl+Z", false, can_undo_erase)) {
-                gui.undo_erase_stroke();
+            std::string undo_text = gui.can_undo()
+                ? (gui.get_undo_label().empty() ? "Undo" : ("Undo " + gui.get_undo_label()))
+                : "Undo";
+            if (ImGui::MenuItem(undo_text.c_str(), "Ctrl+Z", false, gui.can_undo())) {
+                gui.request_undo();
             }
-            bool can_redo_erase = (gui.m_active_tool == ActiveTool::AiInpaint && !gui.m_erase_redo_stack.empty());
-            if (ImGui::MenuItem("Redo Mask Stroke", "Ctrl+Y", false, can_redo_erase)) {
-                gui.redo_erase_stroke();
+            gui.register_dom_last_item("menu_edit_undo", undo_text, "menu_item", false, gui.can_undo());
+
+            std::string redo_text = gui.can_redo()
+                ? (gui.get_redo_label().empty() ? "Redo" : ("Redo " + gui.get_redo_label()))
+                : "Redo";
+            if (ImGui::MenuItem(redo_text.c_str(), "Ctrl+Y", false, gui.can_redo())) {
+                gui.request_redo();
             }
+            gui.register_dom_last_item("menu_edit_redo", redo_text, "menu_item", false, gui.can_redo());
+
             ImGui::Separator();
             bool has_mask = !gui.m_erase_strokes.empty() || EraseTool::get().has_mask_edits();
             if (ImGui::MenuItem("Clear Erase Mask", "Esc", false, has_mask)) {
+                gui.notify_before_edit("Clear Mask");
                 gui.clear_erase_strokes();
                 gui.m_req_clear_mask = true;
             }
@@ -114,6 +130,9 @@ void render_menu_bar(GuiManager &gui) {
                 gui.m_req_reset_view = true;
             }
             ImGui::EndMenu();
+        } else {
+            gui.m_dom.register_item("menu_edit_undo", "Undo", "menu_item", ImVec2(0.0f, 0.0f), ImVec2(0.0f, 0.0f), false, gui.can_undo());
+            gui.m_dom.register_item("menu_edit_redo", "Redo", "menu_item", ImVec2(0.0f, 0.0f), ImVec2(0.0f, 0.0f), false, gui.can_redo());
         }
 
         if (ImGui::BeginMenu("Settings")) {
@@ -127,7 +146,7 @@ void render_menu_bar(GuiManager &gui) {
             if (ImGui::MenuItem("Hide Side Panels", "Tab", &gui.m_hide_panels)) {}
             ImGui::Separator();
             if (ImGui::MenuItem("Preferences...", "Ctrl+,")) {
-                gui.m_req_open_prefs = true;
+                gui.open_prefs_modal();
             }
             gui.register_dom_last_item("menu_settings_prefs", "Preferences...", "menu_item");
             ImGui::EndMenu();
@@ -167,17 +186,23 @@ void render_menu_bar(GuiManager &gui) {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Enable All Shaders")) {
+                gui.notify_before_edit("Enable All Shaders");
                 for (auto &fx : gui.m_effects) {
                     fx.enabled = true;
                 }
+                gui.mark_active_document_dirty();
             }
             if (ImGui::MenuItem("Disable All Shaders")) {
+                gui.notify_before_edit("Disable All Shaders");
                 for (auto &fx : gui.m_effects) {
                     fx.enabled = false;
                 }
+                gui.mark_active_document_dirty();
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Reload All Shaders", "F5")) {
+                gui.notify_before_edit("Reload All Shaders");
+                gui.m_req_reload_shaders = true;
                 gui.m_effects.clear();
                 add_sample_effects(gui.m_effects);
                 gui.m_selected_effect_idx = 0;
@@ -213,6 +238,52 @@ void render_menu_bar(GuiManager &gui) {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Toggle Side Panels", "Tab", &gui.m_hide_panels)) {}
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("Extensions")) {
+            auto &addon_host = shaderlab::ReShadeAddonHost::get();
+            if (ImGui::MenuItem("Add Extension...")) {
+                std::wstring path;
+                if (open_file_dialog(
+                        gui.m_hwnd,
+                        L"ReShade Addons (*.addon;*.addon64;*.dll)\0*.addon;*.addon64;*.dll\0All Files (*.*)\0*.*\0",
+                        path)) {
+                    size_t prev_ov_count = addon_host.get_overlays().size();
+                    std::string err;
+                    if (addon_host.load_addon_from_path(std::filesystem::path(path), &err)) {
+                        auto &ovs = addon_host.get_overlays();
+                        for (size_t k = prev_ov_count; k < ovs.size(); ++k) {
+                            ovs[k].open = true;
+                        }
+                    }
+                }
+            }
+            if (ImGui::MenuItem("Rescan Addons Folder")) {
+                wchar_t exe_buf[MAX_PATH] = {};
+                if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+                    size_t prev_ov_count = addon_host.get_overlays().size();
+                    addon_host.scan_and_load_addons(std::filesystem::path(exe_buf).parent_path());
+                    auto &ovs = addon_host.get_overlays();
+                    for (size_t k = prev_ov_count; k < ovs.size(); ++k) {
+                        ovs[k].open = true;
+                    }
+                }
+            }
+            ImGui::Separator();
+
+            auto &overlays = addon_host.get_overlays();
+            if (overlays.empty()) {
+                ImGui::TextDisabled("No ReShade extensions loaded");
+            } else {
+                for (size_t i = 0; i < overlays.size(); ++i) {
+                    auto &ov = overlays[i];
+                    std::string item_label = ov.title + "##ext_" + std::to_string(i);
+                    if (ImGui::MenuItem(item_label.c_str(), nullptr, ov.open)) {
+                        ov.open = !ov.open;
+                    }
+                }
+            }
             ImGui::EndMenu();
         }
 

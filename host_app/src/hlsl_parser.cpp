@@ -1,4 +1,9 @@
 #include "hlsl_parser.h"
+#include "reshade_addon_host.h"
+#include "stb_image.h"
+#include "effect_preprocessor.hpp"
+#include "effect_parser.hpp"
+#include "effect_codegen.hpp"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cctype>
@@ -499,28 +504,61 @@ private:
 
     void build_include_search_dirs(const std::filesystem::path &base_file) {
         std::vector<std::filesystem::path> raw;
+        std::vector<std::filesystem::path> recursive_roots;
         if (!base_file.empty()) {
             std::filesystem::path d = base_file.parent_path();
             for (int k = 0; k < 4 && !d.empty(); ++k) {
                 raw.push_back(d);
                 raw.push_back(d / "Shaders");
+                raw.push_back(d / "shaders");
+                raw.push_back(d / "Textures");
+                raw.push_back(d / "textures");
                 raw.push_back(d / "reshade-shaders" / "Shaders");
+                raw.push_back(d / "reshade-shaders" / "Textures");
                 raw.push_back(d / "include");
+                recursive_roots.push_back(d / "Shaders");
+                recursive_roots.push_back(d / "shaders");
+                recursive_roots.push_back(d / "reshade-shaders");
                 d = d.parent_path();
             }
         }
         wchar_t exe_buf[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
             std::filesystem::path ed = std::filesystem::path(exe_buf).parent_path();
-            raw.push_back(ed / "reshade-shaders" / "Shaders");
-            raw.push_back(ed / "Shaders");
-            raw.push_back(ed.parent_path() / "reshade-shaders" / "Shaders");
-            raw.push_back(ed.parent_path().parent_path() / "reshade-shaders" / "Shaders");
+            for (int up = 0; up < 3 && !ed.empty(); ++up) {
+                raw.push_back(ed);
+                raw.push_back(ed / "reshade-shaders" / "Shaders");
+                raw.push_back(ed / "reshade-shaders" / "Textures");
+                raw.push_back(ed / "Shaders");
+                raw.push_back(ed / "shaders");
+                raw.push_back(ed / "Textures");
+                raw.push_back(ed / "textures");
+                recursive_roots.push_back(ed / "reshade-shaders");
+                recursive_roots.push_back(ed / "Shaders");
+                recursive_roots.push_back(ed / "shaders");
+                ed = ed.parent_path();
+            }
         }
         std::error_code ec;
+        std::unordered_set<std::string> seen;
+        auto add_dir = [&](const std::filesystem::path &dir) {
+            if (dir.empty() || !std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) return;
+            std::string key = normalize_path_key(dir);
+            if (seen.insert(key).second) {
+                m_search_dirs.push_back(dir);
+            }
+        };
         for (const auto &r : raw) {
-            if (!r.empty() && std::filesystem::exists(r, ec) && std::filesystem::is_directory(r, ec)) {
-                m_search_dirs.push_back(r);
+            add_dir(r);
+        }
+        for (const auto &root : recursive_roots) {
+            if (root.empty() || !std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) continue;
+            add_dir(root);
+            for (const auto &entry : std::filesystem::recursive_directory_iterator(
+                     root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                if (entry.is_directory(ec)) {
+                    add_dir(entry.path());
+                }
             }
         }
     }
@@ -700,6 +738,26 @@ private:
                 i += 2;
                 while (i < body.size() && (body[i] == ' ' || body[i] == '\t')) ++i;
                 continue;
+            }
+            if (body[i] == '#') {
+                size_t k = i + 1;
+                while (k < body.size() && (body[k] == ' ' || body[k] == '\t')) ++k;
+                if (k < body.size() && is_ident_start(body[k])) {
+                    size_t st = k++;
+                    while (k < body.size() && is_ident_char(body[k])) ++k;
+                    std::string id = body.substr(st, k - st);
+                    auto it = pmap.find(id);
+                    if (it != pmap.end()) {
+                        res.push_back('"');
+                        for (char ch : it->second) {
+                            if (ch == '\\' || ch == '"') res.push_back('\\');
+                            res.push_back(ch);
+                        }
+                        res.push_back('"');
+                        i = k;
+                        continue;
+                    }
+                }
             }
             if (is_ident_start(body[i])) {
                 size_t st = i++;
@@ -952,7 +1010,6 @@ private:
 // -------------------- Parsing & Transpiling Helpers --------------------
 
 double eval_dim_expr(const std::string &expr_in, uint32_t buf_w, uint32_t buf_h) {
-    // Simple arithmetic parser for Width/Height = BUFFER_WIDTH / 2 etc.
     std::string expr = expr_in;
     auto replace_tok = [&](const std::string &from, const std::string &to) {
         size_t pos = 0;
@@ -973,49 +1030,163 @@ double eval_dim_expr(const std::string &expr_in, uint32_t buf_w, uint32_t buf_h)
     replace_tok("BUFFER_RCP_HEIGHT", std::to_string(1.0 / std::max(1u, buf_h)));
 
     size_t p = 0;
-    auto parse_add = [&](auto &self) -> double {
-        auto parse_mul = [&](auto &self_m) -> double {
-            auto parse_atom = [&](auto &self_a) -> double {
-                while (p < expr.size() && std::isspace(static_cast<unsigned char>(expr[p]))) ++p;
-                if (p < expr.size() && expr[p] == '(') {
-                    ++p;
-                    double v = self(self);
-                    while (p < expr.size() && std::isspace(static_cast<unsigned char>(expr[p]))) ++p;
-                    if (p < expr.size() && expr[p] == ')') ++p;
+    auto skip_ws = [&]() {
+        while (p < expr.size() && std::isspace(static_cast<unsigned char>(expr[p]))) ++p;
+    };
+    auto parse_ternary = [&](auto &self) -> double {
+        auto parse_bitor = [&]() -> double {
+            auto parse_bitxor = [&]() -> double {
+                auto parse_bitand = [&]() -> double {
+                    auto parse_rel = [&]() -> double {
+                        auto parse_shift = [&]() -> double {
+                            auto parse_add = [&]() -> double {
+                                auto parse_mul = [&]() -> double {
+                                    auto parse_atom = [&](auto &self_at) -> double {
+                                        skip_ws();
+                                        if (p < expr.size() && expr[p] == '(') {
+                                            size_t save = p++;
+                                            skip_ws();
+                                            // handle C-style (int)/(uint)/(float) cast
+                                            if (starts_with_word(expr, p, "int") || starts_with_word(expr, p, "uint") || starts_with_word(expr, p, "float")) {
+                                                while (p < expr.size() && is_ident_char(expr[p])) ++p;
+                                                skip_ws();
+                                                if (p < expr.size() && expr[p] == ')') {
+                                                    ++p;
+                                                    return self_at(self_at);
+                                                }
+                                            }
+                                            p = save + 1;
+                                            double v = self(self);
+                                            skip_ws();
+                                            if (p < expr.size() && expr[p] == ')') ++p;
+                                            return v;
+                                        }
+                                        if (p < expr.size() && expr[p] == '-') { ++p; return -self_at(self_at); }
+                                        if (p < expr.size() && expr[p] == '+') { ++p; return self_at(self_at); }
+                                        if (p < expr.size() && expr[p] == '!') { ++p; return (std::abs(self_at(self_at)) < 1e-9) ? 1.0 : 0.0; }
+                                        if (starts_with_word(expr, p, "int") || starts_with_word(expr, p, "uint") || starts_with_word(expr, p, "float")) {
+                                            while (p < expr.size() && is_ident_char(expr[p])) ++p;
+                                            skip_ws();
+                                            if (p < expr.size() && expr[p] == '(') {
+                                                ++p;
+                                                double v = self(self);
+                                                skip_ws();
+                                                if (p < expr.size() && expr[p] == ')') ++p;
+                                                return v;
+                                            }
+                                        }
+                                        if (p + 1 < expr.size() && expr[p] == '0' && (expr[p + 1] == 'x' || expr[p + 1] == 'X')) {
+                                            char *endp = nullptr;
+                                            long long hv = std::strtoll(expr.c_str() + p, &endp, 16);
+                                            if (endp != expr.c_str() + p) {
+                                                p = static_cast<size_t>(endp - expr.c_str());
+                                                while (p < expr.size() && (expr[p] == 'u' || expr[p] == 'U' || expr[p] == 'l' || expr[p] == 'L')) ++p;
+                                                return static_cast<double>(hv);
+                                            }
+                                        }
+                                        char *endp = nullptr;
+                                        double v = std::strtod(expr.c_str() + p, &endp);
+                                        if (endp == expr.c_str() + p) return 0.0;
+                                        p = static_cast<size_t>(endp - expr.c_str());
+                                        while (p < expr.size() && (expr[p] == 'u' || expr[p] == 'U' || expr[p] == 'f' || expr[p] == 'F' || expr[p] == 'l' || expr[p] == 'L')) ++p;
+                                        return v;
+                                    };
+                                    double v = parse_atom(parse_atom);
+                                    while (true) {
+                                        skip_ws();
+                                        if (p < expr.size() && expr[p] == '*') { ++p; v *= parse_atom(parse_atom); }
+                                        else if (p < expr.size() && expr[p] == '/') {
+                                            ++p;
+                                            double r = parse_atom(parse_atom);
+                                            v = (std::abs(r) > 1e-9) ? (v / r) : v;
+                                        } else if (p < expr.size() && expr[p] == '%') {
+                                            ++p;
+                                            long long r = static_cast<long long>(parse_atom(parse_atom));
+                                            v = (r != 0) ? static_cast<double>(static_cast<long long>(v) % r) : v;
+                                        } else break;
+                                    }
+                                    return v;
+                                };
+                                double v = parse_mul();
+                                while (true) {
+                                    skip_ws();
+                                    if (p < expr.size() && expr[p] == '+') { ++p; v += parse_mul(); }
+                                    else if (p < expr.size() && expr[p] == '-') { ++p; v -= parse_mul(); }
+                                    else break;
+                                }
+                                return v;
+                            };
+                            double v = parse_add();
+                            while (true) {
+                                skip_ws();
+                                if (p + 1 < expr.size() && expr[p] == '<' && expr[p + 1] == '<') {
+                                    p += 2;
+                                    long long sh = static_cast<long long>(parse_add());
+                                    v = (sh >= 0 && sh < 63) ? static_cast<double>(static_cast<long long>(v) << sh) : 0.0;
+                                } else if (p + 1 < expr.size() && expr[p] == '>' && expr[p + 1] == '>') {
+                                    p += 2;
+                                    long long sh = static_cast<long long>(parse_add());
+                                    v = (sh >= 0 && sh < 63) ? static_cast<double>(static_cast<long long>(v) >> sh) : 0.0;
+                                } else break;
+                            }
+                            return v;
+                        };
+                        double v = parse_shift();
+                        while (true) {
+                            skip_ws();
+                            if (p + 1 < expr.size() && expr[p] == '<' && expr[p + 1] == '=') { p += 2; v = (v <= parse_shift()) ? 1.0 : 0.0; }
+                            else if (p + 1 < expr.size() && expr[p] == '>' && expr[p + 1] == '=') { p += 2; v = (v >= parse_shift()) ? 1.0 : 0.0; }
+                            else if (p + 1 < expr.size() && expr[p] == '=' && expr[p + 1] == '=') { p += 2; v = (std::abs(v - parse_shift()) < 1e-9) ? 1.0 : 0.0; }
+                            else if (p + 1 < expr.size() && expr[p] == '!' && expr[p + 1] == '=') { p += 2; v = (std::abs(v - parse_shift()) >= 1e-9) ? 1.0 : 0.0; }
+                            else if (p < expr.size() && expr[p] == '<' && (p + 1 >= expr.size() || expr[p + 1] != '<')) { ++p; v = (v < parse_shift()) ? 1.0 : 0.0; }
+                            else if (p < expr.size() && expr[p] == '>' && (p + 1 >= expr.size() || expr[p + 1] != '>')) { ++p; v = (v > parse_shift()) ? 1.0 : 0.0; }
+                            else break;
+                        }
+                        return v;
+                    };
+                    double v = parse_rel();
+                    while (true) {
+                        skip_ws();
+                        if (p < expr.size() && expr[p] == '&' && (p + 1 >= expr.size() || expr[p + 1] != '&')) {
+                            ++p;
+                            v = static_cast<double>(static_cast<long long>(v) & static_cast<long long>(parse_rel()));
+                        } else break;
+                    }
                     return v;
+                };
+                double v = parse_bitand();
+                while (true) {
+                    skip_ws();
+                    if (p < expr.size() && expr[p] == '^') {
+                        ++p;
+                        v = static_cast<double>(static_cast<long long>(v) ^ static_cast<long long>(parse_bitand()));
+                    } else break;
                 }
-                if (p < expr.size() && expr[p] == '-') {
-                    ++p;
-                    return -self_a(self_a);
-                }
-                char *endp = nullptr;
-                double v = std::strtod(expr.c_str() + p, &endp);
-                if (endp == expr.c_str() + p) return 0.0;
-                p = static_cast<size_t>(endp - expr.c_str());
                 return v;
             };
-            double v = parse_atom(parse_atom);
+            double v = parse_bitxor();
             while (true) {
-                while (p < expr.size() && std::isspace(static_cast<unsigned char>(expr[p]))) ++p;
-                if (p < expr.size() && expr[p] == '*') { ++p; v *= parse_atom(parse_atom); }
-                else if (p < expr.size() && expr[p] == '/') {
+                skip_ws();
+                if (p < expr.size() && expr[p] == '|' && (p + 1 >= expr.size() || expr[p + 1] != '|')) {
                     ++p;
-                    double r = parse_atom(parse_atom);
-                    v = (std::abs(r) > 1e-9) ? (v / r) : v;
+                    v = static_cast<double>(static_cast<long long>(v) | static_cast<long long>(parse_bitxor()));
                 } else break;
             }
             return v;
         };
-        double v = parse_mul(parse_mul);
-        while (true) {
-            while (p < expr.size() && std::isspace(static_cast<unsigned char>(expr[p]))) ++p;
-            if (p < expr.size() && expr[p] == '+') { ++p; v += parse_mul(parse_mul); }
-            else if (p < expr.size() && expr[p] == '-') { ++p; v -= parse_mul(parse_mul); }
-            else break;
+        double cond = parse_bitor();
+        skip_ws();
+        if (p < expr.size() && expr[p] == '?') {
+            ++p;
+            double a = self(self);
+            skip_ws();
+            if (p < expr.size() && expr[p] == ':') ++p;
+            double b = self(self);
+            return (std::abs(cond) > 1e-9) ? a : b;
         }
-        return v;
+        return cond;
     };
-    return parse_add(parse_add);
+    return parse_ternary(parse_ternary);
 }
 
 DXGI_FORMAT parse_reshade_format(const std::string &fmt_in) {
@@ -1024,6 +1195,8 @@ DXGI_FORMAT parse_reshade_format(const std::string &fmt_in) {
     if (f == "r16") return DXGI_FORMAT_R16_UNORM;
     if (f == "r16f") return DXGI_FORMAT_R16_FLOAT;
     if (f == "r32f") return DXGI_FORMAT_R32_FLOAT;
+    if (f == "r32u" || f == "r32ui" || f == "r32uint") return DXGI_FORMAT_R32_UINT;
+    if (f == "r32i" || f == "r32si" || f == "r32sint") return DXGI_FORMAT_R32_SINT;
     if (f == "rg8") return DXGI_FORMAT_R8G8_UNORM;
     if (f == "rg16") return DXGI_FORMAT_R16G16_UNORM;
     if (f == "rg16f") return DXGI_FORMAT_R16G16_FLOAT;
@@ -1033,6 +1206,7 @@ DXGI_FORMAT parse_reshade_format(const std::string &fmt_in) {
     if (f == "rgba16f") return DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (f == "rgba32f") return DXGI_FORMAT_R32G32B32A32_FLOAT;
     if (f == "rgb10a2") return DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (f == "r11g11b10f") return DXGI_FORMAT_R11G11B10_FLOAT;
     return DXGI_FORMAT_R8G8B8A8_UNORM;
 }
 
@@ -1136,6 +1310,7 @@ struct ParsedTextureDecl {
     CustomRenderTargetSpec rt_spec;
     bool is_backbuffer = false;
     bool is_depth = false;
+    bool is_3d = false;
 };
 
 struct ParsedSamplerDecl {
@@ -1144,12 +1319,28 @@ struct ParsedSamplerDecl {
     int filter_mode = 0;
     int address_u = 0;
     int address_v = 0;
+    bool is_3d = false;
+};
+
+struct ParsedStorageDecl {
+    std::string name;
+    std::string tex_name;
+    uint32_t mip_level = 0;
+    bool is_3d = false;
 };
 
 struct ParsedPassDecl {
     std::string pass_name;
     std::string vs_entry = "PostProcessVS";
     std::string ps_entry;
+    bool is_compute = false;
+    std::string cs_entry;
+    std::string cs_threads_x = "1";
+    std::string cs_threads_y = "1";
+    std::string cs_threads_z = "1";
+    uint32_t dispatch_x = 1;
+    uint32_t dispatch_y = 1;
+    uint32_t dispatch_z = 1;
     std::vector<std::string> render_targets;
     bool clear_rt = false;
     bool srgb_write = false;
@@ -1159,6 +1350,7 @@ struct ParsedShaderProgram {
     std::string hlsl_body;
     std::vector<ParsedTextureDecl> textures;
     std::vector<ParsedSamplerDecl> samplers;
+    std::vector<ParsedStorageDecl> storages;
     std::vector<ParsedUniformInfo> uniforms_meta;
     std::vector<ParsedPassDecl> passes;
 };
@@ -1264,10 +1456,31 @@ std::string flatten_namespaces(const std::string &src) {
                         }
                     }
 
-                    // Prefix occurrences of namespace-local symbols inside inner_flat
+                    // Prefix occurrences of namespace-local symbols inside inner_flat while respecting local variable shadowing
                     std::unordered_set<std::string> sym_set(ns_symbols.begin(), ns_symbols.end());
                     std::string prefixed;
                     prefixed.reserve(inner_flat.size());
+                    std::vector<std::unordered_set<std::string>> scope_shadows(1);
+                    std::unordered_set<std::string> pending_shadows;
+                    std::unordered_set<std::string> param_shadows;
+                    bool can_start_type = true;
+                    bool prev_was_type = false;
+                    int paren_depth = 0;
+                    int pending_paren_depth = 0;
+
+                    auto is_ctl_kw = [](const std::string &t) {
+                        return t == "if" || t == "else" || t == "for" || t == "while" || t == "do" ||
+                               t == "switch" || t == "case" || t == "default" || t == "return" ||
+                               t == "break" || t == "continue" || t == "discard" || t == "struct" ||
+                               t == "namespace" || t == "technique" || t == "pass";
+                    };
+                    auto is_qual_kw = [](const std::string &t) {
+                        return t == "const" || t == "static" || t == "groupshared" || t == "in" ||
+                               t == "out" || t == "inout" || t == "uniform" || t == "precise" ||
+                               t == "row_major" || t == "column_major" || t == "linear" ||
+                               t == "centroid" || t == "nointerpolation" || t == "noperspective" || t == "sample";
+                    };
+
                     for (size_t q = 0; q < inner_flat.size();) {
                         if (inner_flat[q] == '"') {
                             prefixed.push_back(inner_flat[q++]);
@@ -1277,19 +1490,130 @@ std::string flatten_namespaces(const std::string &src) {
                                 if (ch == '\\' && q < inner_flat.size()) prefixed.push_back(inner_flat[q++]);
                                 else if (ch == '"') break;
                             }
+                            can_start_type = false;
+                            prev_was_type = false;
+                        } else if (inner_flat[q] == '/' && q + 1 < inner_flat.size() && inner_flat[q + 1] == '/') {
+                            size_t nl = inner_flat.find('\n', q);
+                            size_t end_c = (nl == std::string::npos) ? inner_flat.size() : (nl + 1);
+                            prefixed.append(inner_flat, q, end_c - q);
+                            q = end_c;
+                        } else if (inner_flat[q] == '/' && q + 1 < inner_flat.size() && inner_flat[q + 1] == '*') {
+                            size_t ec = inner_flat.find("*/", q + 2);
+                            size_t end_c = (ec == std::string::npos) ? inner_flat.size() : (ec + 2);
+                            prefixed.append(inner_flat, q, end_c - q);
+                            q = end_c;
                         } else if (is_ident_start(inner_flat[q])) {
                             size_t st = q++;
                             while (q < inner_flat.size() && is_ident_char(inner_flat[q])) ++q;
                             std::string tok = inner_flat.substr(st, q - st);
-                            // Don't double prefix or rename member access `.sym`
                             bool is_member = (st > 0 && inner_flat[st - 1] == '.');
-                            if (!is_member && sym_set.count(tok)) {
-                                prefixed += ns_name + "_" + tok;
-                            } else {
+                            bool ctl = is_ctl_kw(tok);
+                            bool qual = is_qual_kw(tok);
+
+                            // Check if this identifier declares a local variable or parameter that shadows a namespace symbol
+                            bool is_local_decl = false;
+                            if (!is_member && !ctl && !qual && prev_was_type && (scope_shadows.size() > 1 || paren_depth > 0)) {
+                                size_t nx = skip_ws_and_comments(inner_flat, q);
+                                while (nx < inner_flat.size() && inner_flat[nx] == '[') {
+                                    size_t cb_brk = find_matching_delim(inner_flat, nx, '[', ']');
+                                    if (cb_brk == std::string::npos) break;
+                                    nx = skip_ws_and_comments(inner_flat, cb_brk + 1);
+                                }
+                                if (nx < inner_flat.size()) {
+                                    char nc = inner_flat[nx];
+                                    if (nc == '=' || nc == ';' || nc == ',' || nc == ')') {
+                                        is_local_decl = true;
+                                    }
+                                }
+                            }
+
+                            if (is_local_decl && sym_set.count(tok)) {
+                                if (scope_shadows.size() == 1 && paren_depth > 0) {
+                                    param_shadows.insert(tok);
+                                } else if (scope_shadows.size() > 1) {
+                                    pending_shadows.insert(tok);
+                                    pending_paren_depth = paren_depth;
+                                }
                                 prefixed += tok;
+                            } else {
+                                bool shadowed = false;
+                                if (!is_member && scope_shadows.size() > 1) {
+                                    for (const auto &sc : scope_shadows) {
+                                        if (sc.count(tok)) { shadowed = true; break; }
+                                    }
+                                }
+                                if (!is_member && !shadowed && sym_set.count(tok)) {
+                                    prefixed += ns_name + "_" + tok;
+                                } else {
+                                    prefixed += tok;
+                                }
+                            }
+
+                            if (ctl) {
+                                can_start_type = false;
+                                prev_was_type = false;
+                            } else if (qual) {
+                                // keep current can_start_type / prev_was_type
+                            } else if (can_start_type && !is_member) {
+                                prev_was_type = true;
+                                can_start_type = false;
+                            } else {
+                                prev_was_type = false;
+                                can_start_type = false;
                             }
                         } else {
-                            prefixed.push_back(inner_flat[q++]);
+                            char ch = inner_flat[q++];
+                            prefixed.push_back(ch);
+                            if (std::isspace(static_cast<unsigned char>(ch))) {
+                                continue;
+                            }
+                            if (ch == '(') {
+                                ++paren_depth;
+                                can_start_type = true;
+                                prev_was_type = false;
+                            } else if (ch == ')') {
+                                if (paren_depth > 0) --paren_depth;
+                                can_start_type = false;
+                                prev_was_type = false;
+                            } else if (ch == '{') {
+                                scope_shadows.emplace_back();
+                                if (!param_shadows.empty()) {
+                                    for (const auto &ps : param_shadows) scope_shadows.back().insert(ps);
+                                    param_shadows.clear();
+                                }
+                                can_start_type = true;
+                                prev_was_type = false;
+                            } else if (ch == '}') {
+                                if (scope_shadows.size() > 1) scope_shadows.pop_back();
+                                pending_shadows.clear();
+                                can_start_type = true;
+                                prev_was_type = false;
+                            } else if (ch == ';') {
+                                if (!pending_shadows.empty() && !scope_shadows.empty()) {
+                                    for (const auto &ps : pending_shadows) scope_shadows.back().insert(ps);
+                                    pending_shadows.clear();
+                                }
+                                if (scope_shadows.size() == 1) param_shadows.clear();
+                                can_start_type = true;
+                                prev_was_type = false;
+                            } else if (ch == ',') {
+                                if (!pending_shadows.empty() && paren_depth == pending_paren_depth && !scope_shadows.empty()) {
+                                    for (const auto &ps : pending_shadows) scope_shadows.back().insert(ps);
+                                    pending_shadows.clear();
+                                }
+                                if (paren_depth > 0 && scope_shadows.size() == 1) {
+                                    can_start_type = true;
+                                } else {
+                                    can_start_type = false;
+                                }
+                                prev_was_type = false;
+                            } else if (ch == ':') {
+                                can_start_type = false;
+                                prev_was_type = false;
+                            } else {
+                                can_start_type = false;
+                                prev_was_type = false;
+                            }
                         }
                     }
                     out += prefixed;
@@ -1385,6 +1709,14 @@ std::string rewrite_tex2d_offset_and_gather(
                                 matched_gather = true;
                                 break;
                             }
+                            if (!s_expr.empty() && is_ident_start(s_expr[0])) {
+                                out += "(__p_tex_" + s_expr + "." + g.method + "(__p_smp_" + s_expr + ", (" + args[1] + ")";
+                                if (args.size() >= 3) out += ", (" + args[2] + ")";
+                                out += "))";
+                                i = rp + 1;
+                                matched_gather = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1397,9 +1729,191 @@ std::string rewrite_tex2d_offset_and_gather(
     return out;
 }
 
+std::string rewrite_member_array_brace_assign(const std::string &code) {
+    std::string out;
+    out.reserve(code.size() + 256);
+    int brace_depth = 0;
+    size_t i = 0;
+    while (i < code.size()) {
+        if (code[i] == '"') {
+            out.push_back(code[i++]);
+            while (i < code.size()) {
+                char c = code[i++];
+                out.push_back(c);
+                if (c == '\\' && i < code.size()) out.push_back(code[i++]);
+                else if (c == '"') break;
+            }
+            continue;
+        }
+        if (code[i] == '/' && i + 1 < code.size() && code[i + 1] == '/') {
+            size_t nl = code.find('\n', i);
+            size_t end_c = (nl == std::string::npos) ? code.size() : (nl + 1);
+            out.append(code, i, end_c - i);
+            i = end_c;
+            continue;
+        }
+        if (code[i] == '/' && i + 1 < code.size() && code[i + 1] == '*') {
+            size_t ec = code.find("*/", i + 2);
+            size_t end_c = (ec == std::string::npos) ? code.size() : (ec + 2);
+            out.append(code, i, end_c - i);
+            i = end_c;
+            continue;
+        }
+        if (code[i] == '{') {
+            ++brace_depth;
+            out.push_back(code[i++]);
+            continue;
+        }
+        if (code[i] == '}') {
+            if (brace_depth > 0) --brace_depth;
+            out.push_back(code[i++]);
+            continue;
+        }
+        if (brace_depth > 0 && code[i] == '=' &&
+            (i == 0 || (code[i - 1] != '!' && code[i - 1] != '<' && code[i - 1] != '>' && code[i - 1] != '=')) &&
+            (i + 1 >= code.size() || code[i + 1] != '='))
+        {
+            size_t ob = skip_ws_and_comments(code, i + 1);
+            if (ob < code.size() && code[ob] == '{') {
+                size_t cb = find_matching_delim(code, ob, '{', '}');
+                if (cb != std::string::npos) {
+                    size_t semi = skip_ws_and_comments(code, cb + 1);
+                    if (semi < code.size() && code[semi] == ';') {
+                        size_t stmt_start = out.size();
+                        while (stmt_start > 0 && out[stmt_start - 1] != ';' && out[stmt_start - 1] != '{' && out[stmt_start - 1] != '}') {
+                            --stmt_start;
+                        }
+                        std::string raw_lhs = out.substr(stmt_start);
+                        std::string lhs = trim_copy(raw_lhs);
+                        bool lhs_ok = !lhs.empty() && lhs.find('.') != std::string::npos &&
+                                      lhs.find(';') == std::string::npos && lhs.find('(') == std::string::npos &&
+                                      lhs.find('=') == std::string::npos;
+                        if (lhs_ok) {
+                            auto items = split_top_level_args(code.substr(ob + 1, cb - ob - 1));
+                            size_t lead = 0;
+                            while (lead < raw_lhs.size() && std::isspace(static_cast<unsigned char>(raw_lhs[lead]))) ++lead;
+                            std::string indent = raw_lhs.substr(0, lead);
+                            out.resize(stmt_start);
+                            out += indent;
+                            for (size_t k = 0; k < items.size(); ++k) {
+                                if (k > 0) out += " ";
+                                out += lhs + "[" + std::to_string(k) + "] = (" + trim_copy(items[k]) + ");";
+                            }
+                            i = semi + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push_back(code[i++]);
+    }
+    return out;
+}
+
+std::string rewrite_reshade_atomics(const std::string &code) {
+    static const std::pair<const char *, const char *> kAtomics[] = {
+        { "atomicAdd", "InterlockedAdd" },
+        { "atomicMin", "InterlockedMin" },
+        { "atomicMax", "InterlockedMax" },
+        { "atomicAnd", "InterlockedAnd" },
+        { "atomicOr", "InterlockedOr" },
+        { "atomicXor", "InterlockedXor" },
+        { "atomicExchange", "InterlockedExchange" },
+        { "atomicCompSwap", "InterlockedCompareExchange" },
+        { "atomicCompareExchange", "InterlockedCompareExchange" },
+    };
+
+    std::string out;
+    out.reserve(code.size() + 256);
+    int atomic_tmp_id = 0;
+    size_t i = 0;
+    while (i < code.size()) {
+        if (code[i] == '"') {
+            out.push_back(code[i++]);
+            while (i < code.size()) {
+                char c = code[i++];
+                out.push_back(c);
+                if (c == '\\' && i < code.size()) out.push_back(code[i++]);
+                else if (c == '"') break;
+            }
+            continue;
+        }
+        if (code[i] == '/' && i + 1 < code.size() && code[i + 1] == '/') {
+            size_t nl = code.find('\n', i);
+            size_t end_c = (nl == std::string::npos) ? code.size() : (nl + 1);
+            out.append(code, i, end_c - i);
+            i = end_c;
+            continue;
+        }
+        if (code[i] == '/' && i + 1 < code.size() && code[i + 1] == '*') {
+            size_t ec = code.find("*/", i + 2);
+            size_t end_c = (ec == std::string::npos) ? code.size() : (ec + 2);
+            out.append(code, i, end_c - i);
+            i = end_c;
+            continue;
+        }
+        if (is_ident_start(code[i])) {
+            const char *mapped = nullptr;
+            size_t kw_len = 0;
+            for (const auto &kv : kAtomics) {
+                if (starts_with_word(code, i, kv.first)) {
+                    mapped = kv.second;
+                    kw_len = std::strlen(kv.first);
+                    break;
+                }
+            }
+            if (mapped) {
+                size_t lp = skip_ws_and_comments(code, i + kw_len);
+                if (lp < code.size() && code[lp] == '(') {
+                    size_t rp = find_matching_delim(code, lp, '(', ')');
+                    if (rp != std::string::npos) {
+                        std::string args_str = code.substr(lp + 1, rp - lp - 1);
+                        size_t semi = skip_ws_and_comments(code, rp + 1);
+                        if (semi < code.size() && code[semi] == ';') {
+                            size_t stmt_start = out.size();
+                            while (stmt_start > 0 && out[stmt_start - 1] != ';' && out[stmt_start - 1] != '{' && out[stmt_start - 1] != '}') {
+                                --stmt_start;
+                            }
+                            std::string raw_prefix = out.substr(stmt_start);
+                            std::string prefix = trim_copy(raw_prefix);
+                            if (prefix.empty()) {
+                                if (std::strcmp(mapped, "InterlockedCompareExchange") == 0) {
+                                    std::string tmp = "__sl_acmp_" + std::to_string(atomic_tmp_id++);
+                                    out += "{ uint " + tmp + " = 0; " + std::string(mapped) + "(" + args_str + ", " + tmp + "); }";
+                                } else {
+                                    out += std::string(mapped) + "(" + args_str + ");";
+                                }
+                                i = semi + 1;
+                                continue;
+                            }
+                            if (!prefix.empty() && prefix.back() == '=' &&
+                                (prefix.size() == 1 || (prefix[prefix.size() - 2] != '=' && prefix[prefix.size() - 2] != '!' && prefix[prefix.size() - 2] != '<' && prefix[prefix.size() - 2] != '>')))
+                            {
+                                size_t lead = 0;
+                                while (lead < raw_prefix.size() && std::isspace(static_cast<unsigned char>(raw_prefix[lead]))) ++lead;
+                                std::string indent = raw_prefix.substr(0, lead);
+                                std::string tmp = "__sl_atomic_" + std::to_string(atomic_tmp_id++);
+                                out.resize(stmt_start);
+                                out += indent + "uint " + tmp + " = 0; " + std::string(mapped) + "(" + args_str + ", " + tmp + "); " + prefix + " " + tmp + ";";
+                                i = semi + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            while (i < code.size() && is_ident_char(code[i])) out.push_back(code[i++]);
+            continue;
+        }
+        out.push_back(code[i++]);
+    }
+    return out;
+}
+
 std::string rewrite_sampler_function_params(const std::string &code) {
     // Rewrites helper parameters `(..., sampler2D foo, ...)` -> `(..., Texture2D __p_tex_foo, SamplerState __p_smp_foo, ...)`
-    // and transforms tex2D(foo, ...) inside that function to work cleanly.
+    // and replaces sampler param references inside the function body `{ ... }` with `__p_tex_foo, __p_smp_foo`.
     std::string out;
     out.reserve(code.size());
     size_t i = 0;
@@ -1414,18 +1928,96 @@ std::string rewrite_sampler_function_params(const std::string &code) {
             }
             continue;
         }
-        bool is_s2d = starts_with_word(code, i, "sampler2D");
-        bool is_s = !is_s2d && starts_with_word(code, i, "sampler");
-        if (is_s2d || is_s) {
-            size_t j = skip_ws_and_comments(code, i + (is_s2d ? 9 : 7));
-            size_t ns = j;
-            while (j < code.size() && is_ident_char(code[j])) ++j;
-            std::string pname = code.substr(ns, j - ns);
-            size_t after = skip_ws_and_comments(code, j);
-            if (!pname.empty() && after < code.size() && (code[after] == ',' || code[after] == ')')) {
-                out += "Texture2D __p_tex_" + pname + ", SamplerState __p_smp_" + pname;
-                i = j;
-                continue;
+        // Detect function header `ret_type fn_name ( params ) [ { body } | ; ]` containing `sampler` params
+        if (code[i] == '(') {
+            size_t rp = find_matching_delim(code, i, '(', ')');
+            if (rp != std::string::npos) {
+                std::string plist = code.substr(i + 1, rp - i - 1);
+                if (plist.find("sampler") != std::string::npos || plist.find("storage") != std::string::npos) {
+                    auto params = split_top_level_args(plist);
+                    std::unordered_set<std::string> sampler_pnames;
+                    std::string new_plist;
+                    bool any_rewritten = false;
+                    for (size_t pi = 0; pi < params.size(); ++pi) {
+                        if (pi > 0) new_plist += ", ";
+                        std::string p = trim_copy(params[pi]);
+                        bool rewrote_p = false;
+                        // Check if param has `sampler` or `sampler2D` (optionally preceded by `in `)
+                        size_t pk = 0;
+                        if (starts_with_word(p, pk, "in")) {
+                            pk = skip_ws_and_comments(p, pk + 2);
+                        }
+                        bool is_s2d = starts_with_word(p, pk, "sampler2D");
+                        bool is_s3d = !is_s2d && starts_with_word(p, pk, "sampler3D");
+                        bool is_s = !is_s2d && !is_s3d && starts_with_word(p, pk, "sampler");
+                        bool is_st2d = !is_s2d && !is_s3d && !is_s && starts_with_word(p, pk, "storage");
+                        bool is_st3d = !is_s2d && !is_s3d && !is_s && !is_st2d && starts_with_word(p, pk, "storage3D");
+                        if (is_s2d || is_s3d || is_s || is_st2d || is_st3d) {
+                            size_t kw_len = (is_s2d || is_s3d || is_st3d) ? 9 : 7;
+                            size_t nj = skip_ws_and_comments(p, pk + kw_len);
+                            size_t ns = nj;
+                            while (nj < p.size() && is_ident_char(p[nj])) ++nj;
+                            std::string pname = p.substr(ns, nj - ns);
+                            if (!pname.empty() && skip_ws_and_comments(p, nj) == p.size()) {
+                                if (is_st3d) {
+                                    new_plist += "RWTexture3D<float4> " + pname;
+                                } else if (is_st2d) {
+                                    new_plist += "RWTexture2D<float4> " + pname;
+                                } else if (is_s3d) {
+                                    new_plist += "Texture3D __p_tex_" + pname + ", SamplerState __p_smp_" + pname;
+                                    sampler_pnames.insert(pname);
+                                } else {
+                                    new_plist += "Texture2D __p_tex_" + pname + ", SamplerState __p_smp_" + pname;
+                                    sampler_pnames.insert(pname);
+                                }
+                                rewrote_p = true;
+                                any_rewritten = true;
+                            }
+                        }
+                        if (!rewrote_p) new_plist += p;
+                    }
+                    if (any_rewritten) {
+                        out += "(" + new_plist + ")";
+                        size_t after_rp = skip_ws_and_comments(code, rp + 1);
+                        if (!sampler_pnames.empty() && after_rp < code.size() && code[after_rp] == '{') {
+                            size_t close_b = find_matching_delim(code, after_rp, '{', '}');
+                            if (close_b != std::string::npos) {
+                                out += code.substr(rp + 1, after_rp - (rp + 1));
+                                std::string body = code.substr(after_rp, close_b - after_rp + 1);
+                                std::string new_body;
+                                new_body.reserve(body.size());
+                                for (size_t b = 0; b < body.size();) {
+                                    if (body[b] == '"') {
+                                        new_body.push_back(body[b++]);
+                                        while (b < body.size()) {
+                                            char c = body[b++];
+                                            new_body.push_back(c);
+                                            if (c == '\\' && b < body.size()) new_body.push_back(body[b++]);
+                                            else if (c == '"') break;
+                                        }
+                                    } else if (is_ident_start(body[b])) {
+                                        size_t st = b++;
+                                        while (b < body.size() && is_ident_char(body[b])) ++b;
+                                        std::string tok = body.substr(st, b - st);
+                                        bool is_member = (st > 0 && body[st - 1] == '.');
+                                        if (!is_member && sampler_pnames.count(tok)) {
+                                            new_body += "__p_tex_" + tok + ", __p_smp_" + tok;
+                                        } else {
+                                            new_body += tok;
+                                        }
+                                    } else {
+                                        new_body.push_back(body[b++]);
+                                    }
+                                }
+                                out += new_body;
+                                i = close_b + 1;
+                                continue;
+                            }
+                        }
+                        i = rp + 1;
+                        continue;
+                    }
+                }
             }
         }
         out.push_back(code[i++]);
@@ -1433,8 +2025,30 @@ std::string rewrite_sampler_function_params(const std::string &code) {
     return out;
 }
 
+bool has_hlsl_var_decl(const std::string &code, const std::string &ident) {
+    size_t pos = 0;
+    while ((pos = code.find(ident, pos)) != std::string::npos) {
+        bool left_ok = (pos == 0 || !is_ident_char(code[pos - 1]));
+        bool right_ok = (pos + ident.size() >= code.size() || !is_ident_char(code[pos + ident.size()]));
+        if (left_ok && right_ok) {
+            size_t after = skip_ws_and_comments(code, pos + ident.size());
+            if (after < code.size() && code[after] == '=') {
+                // Make sure there's a type identifier right before `ident`
+                size_t prev = pos;
+                while (prev > 0 && std::isspace(static_cast<unsigned char>(code[prev - 1]))) --prev;
+                if (prev > 0 && is_ident_char(code[prev - 1])) {
+                    return true;
+                }
+            }
+        }
+        pos += ident.size();
+    }
+    return false;
+}
+
 std::string build_reshade_preamble(
     const ParsedShaderProgram &prog,
+    const std::string &raw_hlsl,
     uint32_t main_w,
     uint32_t main_h)
 {
@@ -1443,25 +2057,31 @@ std::string build_reshade_preamble(
     ss << "float4 __sl_system_viewport;\n"; // xy=(w, h), zw=(1/w, 1/h)
     ss << "float4 __sl_system_time;\n";     // x=frametime_ms, y=timer_ms, z=framecount_f, w=time_sec
     ss << "int __sl_framecount_i;\n";
-    ss << "#undef BUFFER_WIDTH\n";
-    ss << "#undef BUFFER_HEIGHT\n";
-    ss << "#undef BUFFER_RCP_WIDTH\n";
-    ss << "#undef BUFFER_RCP_HEIGHT\n";
-    ss << "#undef BUFFER_PIXEL_SIZE\n";
-    ss << "#undef BUFFER_SCREEN_SIZE\n";
-    ss << "#undef BUFFER_ASPECT_RATIO\n";
-    ss << "#define BUFFER_WIDTH (__sl_system_viewport.x)\n";
-    ss << "#define BUFFER_HEIGHT (__sl_system_viewport.y)\n";
-    ss << "#define BUFFER_RCP_WIDTH (__sl_system_viewport.z)\n";
-    ss << "#define BUFFER_RCP_HEIGHT (__sl_system_viewport.w)\n";
-    ss << "#define BUFFER_PIXEL_SIZE (float2(__sl_system_viewport.z, __sl_system_viewport.w))\n";
-    ss << "#define BUFFER_SCREEN_SIZE (float2(__sl_system_viewport.x, __sl_system_viewport.y))\n";
-    ss << "#define BUFFER_ASPECT_RATIO (__sl_system_viewport.x * __sl_system_viewport.w)\n";
 
+    auto emit_buf_macro = [&](const char *name, const std::string &def_expr) {
+        if (!has_hlsl_var_decl(raw_hlsl, name)) {
+            ss << "#undef " << name << "\n";
+            ss << "#define " << name << " " << def_expr << "\n";
+        }
+    };
+    const uint32_t eff_w = std::max(1u, main_w);
+    const uint32_t eff_h = std::max(1u, main_h);
+    emit_buf_macro("BUFFER_WIDTH", std::to_string(eff_w));
+    emit_buf_macro("BUFFER_HEIGHT", std::to_string(eff_h));
+    emit_buf_macro("BUFFER_RCP_WIDTH", "(1.0 / " + std::to_string(eff_w) + ".0)");
+    emit_buf_macro("BUFFER_RCP_HEIGHT", "(1.0 / " + std::to_string(eff_h) + ".0)");
+    emit_buf_macro("BUFFER_PIXEL_SIZE", "(float2(1.0 / " + std::to_string(eff_w) + ".0, 1.0 / " + std::to_string(eff_h) + ".0))");
+    emit_buf_macro("BUFFER_SCREEN_SIZE", "(float2(" + std::to_string(eff_w) + ".0, " + std::to_string(eff_h) + ".0))");
+    emit_buf_macro("BUFFER_ASPECT_RATIO", "(float(" + std::to_string(eff_w) + ") / float(" + std::to_string(eff_h) + "))");
+
+    std::unordered_map<std::string, DXGI_FORMAT> tex_formats;
+    std::unordered_map<std::string, bool> tex_is_3d;
     std::unordered_set<std::string> emitted_tex;
     for (const auto &t : prog.textures) {
+        tex_formats[t.name] = t.rt_spec.format;
+        tex_is_3d[t.name] = t.is_3d;
         if (emitted_tex.insert(t.name).second) {
-            ss << "Texture2D __sl_tex_" << t.name << ";\n";
+            ss << (t.is_3d ? "Texture3D" : "Texture2D") << " __sl_tex_" << t.name << ";\n";
         }
     }
     if (emitted_tex.find("BackBufferTex") == emitted_tex.end()) {
@@ -1477,26 +2097,76 @@ std::string build_reshade_preamble(
         ss << "#define " << s.name << " __sl_tex_" << tex_ref << ", __sl_smp_" << s.name << "\n";
     }
 
+    for (const auto &st : prog.storages) {
+        DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        auto fit = tex_formats.find(st.tex_name);
+        if (fit != tex_formats.end()) fmt = fit->second;
+        bool is_3d = st.is_3d;
+        auto dit = tex_is_3d.find(st.tex_name);
+        if (dit != tex_is_3d.end() && dit->second) is_3d = true;
+        const char *uav_elem = "float4";
+        if (fmt == DXGI_FORMAT_R32_UINT) uav_elem = "uint";
+        else if (fmt == DXGI_FORMAT_R32_SINT) uav_elem = "int";
+        ss << (is_3d ? "RWTexture3D<" : "RWTexture2D<") << uav_elem << "> __sl_uav_" << st.name << ";\n";
+        ss << "#define " << st.name << " __sl_uav_" << st.name << "\n";
+    }
+
     ss << R"HLSL(
 float4 __sl_tex2D(Texture2D t, SamplerState s, float2 uv) { return t.Sample(s, uv); }
 float4 __sl_tex2D(Texture2D t, SamplerState s, float2 uv, float2 ddx_v, float2 ddy_v) { return t.SampleGrad(s, uv, ddx_v, ddy_v); }
 float4 __sl_tex2Dlod(Texture2D t, SamplerState s, float4 uv_lod) { return t.SampleLevel(s, uv_lod.xy, uv_lod.w); }
 float4 __sl_tex2Dbias(Texture2D t, SamplerState s, float4 uv_bias) { return t.SampleBias(s, uv_bias.xy, uv_bias.w); }
 float4 __sl_tex2Dproj(Texture2D t, SamplerState s, float4 uv_proj) { return t.Sample(s, uv_proj.xy / uv_proj.w); }
+float4 __sl_tex2Dfetch(Texture2D t, SamplerState s, int coord) { return t.Load(int3(coord, 0, 0)); }
+float4 __sl_tex2Dfetch(Texture2D t, SamplerState s, int coord, int mip) { return t.Load(int3(coord, 0, mip)); }
 float4 __sl_tex2Dfetch(Texture2D t, SamplerState s, int2 coord) { return t.Load(int3(coord, 0)); }
 float4 __sl_tex2Dfetch(Texture2D t, SamplerState s, int2 coord, int mip) { return t.Load(int3(coord, mip)); }
 float4 __sl_tex2Dfetch(Texture2D t, SamplerState s, int4 coord) { return t.Load(coord.xyw); }
+float4 __sl_tex2Dfetch(RWTexture2D<float4> uav, int coord) { return uav[int2(coord, 0)]; }
+float4 __sl_tex2Dfetch(RWTexture2D<float4> uav, int2 coord) { return uav[coord]; }
+float4 __sl_tex2Dfetch(RWTexture2D<float4> uav, int2 coord, int mip) { return uav[coord]; }
+float4 __sl_tex2Dfetch(RWTexture2D<float4> uav, int4 coord) { return uav[coord.xy]; }
+uint __sl_tex2Dfetch(RWTexture2D<uint> uav, int coord) { return uav[int2(coord, 0)]; }
+uint __sl_tex2Dfetch(RWTexture2D<uint> uav, int2 coord) { return uav[coord]; }
+int __sl_tex2Dfetch(RWTexture2D<int> uav, int coord) { return uav[int2(coord, 0)]; }
+int __sl_tex2Dfetch(RWTexture2D<int> uav, int2 coord) { return uav[coord]; }
+void __sl_tex2Dstore(RWTexture2D<float4> uav, int2 coord, float4 val) { uav[coord] = val; }
+void __sl_tex2Dstore(RWTexture2D<uint> uav, int2 coord, uint val) { uav[coord] = val; }
+void __sl_tex2Dstore(RWTexture2D<int> uav, int2 coord, int val) { uav[coord] = val; }
 int2 __sl_tex2Dsize(Texture2D t, SamplerState s) { uint w = 0, h = 0, m = 0; t.GetDimensions(0, w, h, m); return int2(w, h); }
 int2 __sl_tex2Dsize(Texture2D t, SamplerState s, int mip) { uint w = 0, h = 0, m = 0; t.GetDimensions((uint)mip, w, h, m); return int2(w, h); }
+int2 __sl_tex2Dsize(RWTexture2D<float4> uav) { uint w = 0, h = 0; uav.GetDimensions(w, h); return int2(w, h); }
+int2 __sl_tex2Dsize(RWTexture2D<uint> uav) { uint w = 0, h = 0; uav.GetDimensions(w, h); return int2(w, h); }
+int2 __sl_tex2Dsize(RWTexture2D<int> uav) { uint w = 0, h = 0; uav.GetDimensions(w, h); return int2(w, h); }
+float4 __sl_tex3D(Texture3D t, SamplerState s, float3 uv) { return t.Sample(s, uv); }
+float4 __sl_tex3Dlod(Texture3D t, SamplerState s, float4 uv_lod) { return t.SampleLevel(s, uv_lod.xyz, uv_lod.w); }
+float4 __sl_tex3Dfetch(Texture3D t, SamplerState s, int3 coord) { return t.Load(int4(coord, 0)); }
+float4 __sl_tex3Dfetch(Texture3D t, SamplerState s, int3 coord, int mip) { return t.Load(int4(coord, mip)); }
+float4 __sl_tex3Dfetch(Texture3D t, SamplerState s, int4 coord) { return t.Load(coord); }
+float4 __sl_tex3Dfetch(RWTexture3D<float4> uav, int3 coord) { return uav[coord]; }
+uint __sl_tex3Dfetch(RWTexture3D<uint> uav, int3 coord) { return uav[coord]; }
+int __sl_tex3Dfetch(RWTexture3D<int> uav, int3 coord) { return uav[coord]; }
+void __sl_tex3Dstore(RWTexture3D<float4> uav, int3 coord, float4 val) { uav[coord] = val; }
+void __sl_tex3Dstore(RWTexture3D<uint> uav, int3 coord, uint val) { uav[coord] = val; }
+void __sl_tex3Dstore(RWTexture3D<int> uav, int3 coord, int val) { uav[coord] = val; }
+int3 __sl_tex3Dsize(Texture3D t, SamplerState s) { uint w = 0, h = 0, d = 0; t.GetDimensions(w, h, d); return int3(w, h, d); }
+int3 __sl_tex3Dsize(RWTexture3D<float4> uav) { uint w = 0, h = 0, d = 0; uav.GetDimensions(w, h, d); return int3(w, h, d); }
 #define tex2D __sl_tex2D
 #define tex2Dlod __sl_tex2Dlod
 #define tex2Dbias __sl_tex2Dbias
 #define tex2Dproj __sl_tex2Dproj
 #define tex2Dfetch __sl_tex2Dfetch
+#define tex2Dstore __sl_tex2Dstore
 #define tex2Dsize __sl_tex2Dsize
+#define tex3D __sl_tex3D
+#define tex3Dlod __sl_tex3Dlod
+#define tex3Dfetch __sl_tex3Dfetch
+#define tex3Dstore __sl_tex3Dstore
+#define tex3Dsize __sl_tex3Dsize
+#define barrier GroupMemoryBarrierWithGroupSync
+#define memoryBarrier DeviceMemoryBarrier
+#define groupMemoryBarrier GroupMemoryBarrier
 )HLSL";
-    (void)main_w;
-    (void)main_h;
     return ss.str();
 }
 
@@ -1583,8 +2253,11 @@ void parse_uniform_declaration(
     if (u.label.empty()) u.label = var_name;
     u.tooltip = get_ann_str("ui_tooltip", "uihelp");
     u.category = get_ann_str("ui_category");
+    u.ui_text = get_ann_str("ui_text");
+    u.category_closed = (to_lower_copy(get_ann_str("ui_category_closed")) == "true");
 
     std::string ui_type = to_lower_copy(get_ann_str("ui_type", "uiwidget"));
+    u.ui_type = ui_type;
     std::string tl = to_lower_copy(var_type);
 
     float parsed_vals[4] = {};
@@ -1593,13 +2266,18 @@ void parse_uniform_declaration(
 
     if (tl == "bool") {
         u.type = gui::ShaderLabUniform::Type::Bool;
+        if (u.ui_type.empty()) u.ui_type = "bool";
         bool def_b = (parsed_n > 0 && std::abs(parsed_vals[0]) > 0.5f);
         u.bool_val = def_b;
         u.default_bool = def_b;
     } else if (tl == "int" || tl == "uint") {
         std::string items = get_ann_str("ui_items");
-        if (!items.empty() || ui_type == "combo" || ui_type == "radio") {
+        if (ui_type == "radio" && items.empty() && !u.ui_text.empty()) {
+            u.type = gui::ShaderLabUniform::Type::Int;
+            u.ui_type = "text";
+        } else if (!items.empty() || ui_type == "combo" || ui_type == "radio") {
             u.type = gui::ShaderLabUniform::Type::Enum;
+            if (u.ui_type.empty()) u.ui_type = "combo";
             size_t pos = 0;
             while (pos < items.size()) {
                 size_t nul = items.find('\0', pos);
@@ -1617,6 +2295,7 @@ void parse_uniform_declaration(
             u.default_enum = def_e;
         } else {
             u.type = gui::ShaderLabUniform::Type::Int;
+            if (u.ui_type.empty()) u.ui_type = "slider";
             u.min_val = get_ann_float("ui_min", "uimin", 0.0f);
             u.max_val = get_ann_float("ui_max", "uimax", 10.0f);
             u.step = get_ann_float("ui_step", "uistep", 1.0f);
@@ -1626,6 +2305,8 @@ void parse_uniform_declaration(
         }
     } else if (tl == "float3" || tl == "half3") {
         u.type = gui::ShaderLabUniform::Type::Color3;
+        u.vec_dim = 3;
+        if (u.ui_type.empty()) u.ui_type = "color";
         for (int k = 0; k < 3; ++k) {
             float v = (k < parsed_n) ? parsed_vals[k] : 1.0f;
             u.color_val[k] = v;
@@ -1634,26 +2315,36 @@ void parse_uniform_declaration(
         u.color_val[3] = u.default_color[3] = 1.0f;
         u.min_val = get_ann_float("ui_min", "uimin", 0.0f);
         u.max_val = get_ann_float("ui_max", "uimax", 1.0f);
-    } else if (tl == "float4" || tl == "half4" || tl == "float2" || tl == "half2") {
-        u.type = (tl.back() == '2') ? gui::ShaderLabUniform::Type::Float : gui::ShaderLabUniform::Type::Color4;
-        if (u.type == gui::ShaderLabUniform::Type::Float) {
-            u.min_val = get_ann_float("ui_min", "uimin", 0.0f);
-            u.max_val = get_ann_float("ui_max", "uimax", 2.0f);
-            u.step = get_ann_float("ui_step", "uistep", 0.01f);
-            float def_f = (parsed_n > 0) ? parsed_vals[0] : 0.5f;
-            u.float_val = def_f;
-            u.default_float = def_f;
-        } else {
-            for (int k = 0; k < 4; ++k) {
-                float v = (k < parsed_n) ? parsed_vals[k] : 1.0f;
-                u.color_val[k] = v;
-                u.default_color[k] = v;
-            }
-            u.min_val = get_ann_float("ui_min", "uimin", 0.0f);
-            u.max_val = get_ann_float("ui_max", "uimax", 1.0f);
+        u.step = get_ann_float("ui_step", "uistep", 0.01f);
+    } else if (tl == "float4" || tl == "half4") {
+        u.type = gui::ShaderLabUniform::Type::Color4;
+        u.vec_dim = 4;
+        if (u.ui_type.empty()) u.ui_type = "color";
+        for (int k = 0; k < 4; ++k) {
+            float v = (k < parsed_n) ? parsed_vals[k] : 1.0f;
+            u.color_val[k] = v;
+            u.default_color[k] = v;
         }
+        u.min_val = get_ann_float("ui_min", "uimin", 0.0f);
+        u.max_val = get_ann_float("ui_max", "uimax", 1.0f);
+        u.step = get_ann_float("ui_step", "uistep", 0.01f);
+    } else if (tl == "float2" || tl == "half2") {
+        u.type = gui::ShaderLabUniform::Type::Color3;
+        u.vec_dim = 2;
+        if (u.ui_type.empty()) u.ui_type = "drag";
+        u.min_val = get_ann_float("ui_min", "uimin", 0.0f);
+        u.max_val = get_ann_float("ui_max", "uimax", 2.0f);
+        u.step = get_ann_float("ui_step", "uistep", 0.01f);
+        for (int k = 0; k < 2; ++k) {
+            float v = (k < parsed_n) ? parsed_vals[k] : (parsed_n == 1 ? parsed_vals[0] : 0.0f);
+            u.color_val[k] = v;
+            u.default_color[k] = v;
+        }
+        u.color_val[2] = u.default_color[2] = 0.0f;
+        u.color_val[3] = u.default_color[3] = 1.0f;
     } else {
         u.type = gui::ShaderLabUniform::Type::Float;
+        if (u.ui_type.empty()) u.ui_type = "slider";
         u.min_val = get_ann_float("ui_min", "uimin", 0.0f);
         u.max_val = get_ann_float("ui_max", "uimax", 1.0f);
         u.step = get_ann_float("ui_step", "uistep", 0.01f);
@@ -1744,21 +2435,32 @@ bool parse_reshade_or_hlsl_program(
             continue;
         }
 
-        if (starts_with_word(flat, i, "texture") || starts_with_word(flat, i, "texture2D")) {
+        if (starts_with_word(flat, i, "texture") || starts_with_word(flat, i, "texture2D") || starts_with_word(flat, i, "texture3D")) {
             bool is2d = starts_with_word(flat, i, "texture2D");
-            size_t j = skip_ws_and_comments(flat, i + (is2d ? 9 : 7));
+            bool is3d = !is2d && starts_with_word(flat, i, "texture3D");
+            size_t j = skip_ws_and_comments(flat, i + ((is2d || is3d) ? 9 : 7));
             size_t n_st = j;
             while (j < flat.size() && is_ident_char(flat[j])) ++j;
             std::string tname = flat.substr(n_st, j - n_st);
             j = skip_ws_and_comments(flat, j);
 
+            std::string tex_source_file;
             if (j < flat.size() && flat[j] == '<') {
                 size_t ca = find_matching_angle(flat, j);
-                if (ca != std::string::npos) j = skip_ws_and_comments(flat, ca + 1);
+                if (ca != std::string::npos) {
+                    auto ann = parse_key_value_block(flat.substr(j + 1, ca - j - 1), false);
+                    if (ann.count("source")) {
+                        tex_source_file = ann["source"];
+                    }
+                    j = skip_ws_and_comments(flat, ca + 1);
+                }
             }
 
             ParsedTextureDecl td;
+            td.rt_spec.source_file = tex_source_file;
             td.name = tname;
+            td.is_3d = is3d;
+            td.rt_spec.is_3d = is3d;
             if (j < flat.size() && flat[j] == ':') {
                 ++j;
                 j = skip_ws_and_comments(flat, j);
@@ -1789,6 +2491,14 @@ bool parse_reshade_or_hlsl_program(
                             td.rt_spec.explicit_height = static_cast<uint32_t>(std::llround(h_val));
                         }
                     }
+                    if (kv.count("depth")) {
+                        double d_val = eval_dim_expr(kv["depth"], buf_w, buf_h);
+                        if (d_val >= 1.0) {
+                            td.rt_spec.explicit_depth = static_cast<uint32_t>(std::llround(d_val));
+                            td.is_3d = true;
+                            td.rt_spec.is_3d = true;
+                        }
+                    }
                     if (kv.count("format")) td.rt_spec.format = parse_reshade_format(kv["format"]);
                     if (kv.count("miplevels")) td.rt_spec.mip_levels = std::max(1, std::atoi(kv["miplevels"].c_str()));
                     j = skip_ws_and_comments(flat, cb + 1);
@@ -1806,9 +2516,10 @@ bool parse_reshade_or_hlsl_program(
             continue;
         }
 
-        if (starts_with_word(flat, i, "sampler") || starts_with_word(flat, i, "sampler2D")) {
+        if (starts_with_word(flat, i, "sampler") || starts_with_word(flat, i, "sampler2D") || starts_with_word(flat, i, "sampler3D")) {
             bool is2d = starts_with_word(flat, i, "sampler2D");
-            size_t j = skip_ws_and_comments(flat, i + (is2d ? 9 : 7));
+            bool is3d = !is2d && starts_with_word(flat, i, "sampler3D");
+            size_t j = skip_ws_and_comments(flat, i + ((is2d || is3d) ? 9 : 7));
             size_t n_st = j;
             while (j < flat.size() && is_ident_char(flat[j])) ++j;
             std::string sname = flat.substr(n_st, j - n_st);
@@ -1821,6 +2532,7 @@ bool parse_reshade_or_hlsl_program(
             if (j < flat.size() && (flat[j] == '{' || flat[j] == ';')) {
                 ParsedSamplerDecl sd;
                 sd.name = sname;
+                sd.is_3d = is3d;
                 if (flat[j] == '{') {
                     size_t cb = find_matching_delim(flat, j, '{', '}');
                     if (cb != std::string::npos) {
@@ -1853,19 +2565,56 @@ bool parse_reshade_or_hlsl_program(
             }
         }
 
-        if (starts_with_word(flat, i, "technique")) {
-            size_t j = skip_ws_and_comments(flat, i + 9);
+        if (starts_with_word(flat, i, "storage") || starts_with_word(flat, i, "storage3D")) {
+            bool is3d = starts_with_word(flat, i, "storage3D");
+            size_t j = skip_ws_and_comments(flat, i + (is3d ? 9 : 7));
+            size_t n_st = j;
             while (j < flat.size() && is_ident_char(flat[j])) ++j;
+            std::string st_name = flat.substr(n_st, j - n_st);
             j = skip_ws_and_comments(flat, j);
             if (j < flat.size() && flat[j] == '<') {
                 size_t ca = find_matching_angle(flat, j);
                 if (ca != std::string::npos) j = skip_ws_and_comments(flat, ca + 1);
             }
+            if (!st_name.empty() && j < flat.size() && flat[j] == '{') {
+                size_t cb = find_matching_delim(flat, j, '{', '}');
+                if (cb != std::string::npos) {
+                    auto kv = parse_key_value_block(flat.substr(j + 1, cb - j - 1), false);
+                    ParsedStorageDecl stdl;
+                    stdl.name = st_name;
+                    stdl.is_3d = is3d;
+                    if (kv.count("texture")) stdl.tex_name = trim_copy(kv["texture"]);
+                    if (kv.count("miplevel")) stdl.mip_level = static_cast<uint32_t>(std::max(0, std::atoi(kv["miplevel"].c_str())));
+                    if (!stdl.tex_name.empty()) {
+                        out_prog.storages.push_back(std::move(stdl));
+                    }
+                    j = skip_ws_and_comments(flat, cb + 1);
+                    if (j < flat.size() && flat[j] == ';') ++j;
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        if (starts_with_word(flat, i, "technique")) {
+            size_t j = skip_ws_and_comments(flat, i + 9);
+            while (j < flat.size() && is_ident_char(flat[j])) ++j;
+            j = skip_ws_and_comments(flat, j);
+            bool tech_enabled = true;
+            if (j < flat.size() && flat[j] == '<') {
+                size_t ca = find_matching_angle(flat, j);
+                if (ca != std::string::npos) {
+                    auto tann = parse_key_value_block(flat.substr(j + 1, ca - j - 1), false);
+                    if (tann.count("enabled") && to_lower_copy(tann["enabled"]) == "false") {
+                        tech_enabled = false;
+                    }
+                    j = skip_ws_and_comments(flat, ca + 1);
+                }
+            }
             if (j < flat.size() && flat[j] == '{') {
                 size_t cb = find_matching_delim(flat, j, '{', '}');
                 if (cb != std::string::npos) {
-                    // Only collect passes from the first enabled technique
-                    if (out_prog.passes.empty()) {
+                    if (tech_enabled) {
                         std::string tech_body = flat.substr(j + 1, cb - j - 1);
                         size_t p = 0;
                         while (p < tech_body.size()) {
@@ -1884,6 +2633,30 @@ bool parse_reshade_or_hlsl_program(
                                         auto kv = parse_key_value_block(tech_body.substr(q + 1, pb - q - 1), false);
                                         if (kv.count("vertexshader")) pass.vs_entry = kv["vertexshader"];
                                         if (kv.count("pixelshader")) pass.ps_entry = kv["pixelshader"];
+                                        if (kv.count("computeshader")) {
+                                            std::string cs_val = trim_copy(kv["computeshader"]);
+                                            size_t lt = cs_val.find('<');
+                                            size_t gt = (lt != std::string::npos) ? cs_val.rfind('>') : std::string::npos;
+                                            if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+                                                pass.cs_entry = trim_copy(cs_val.substr(0, lt));
+                                                auto tdims = split_top_level_args(cs_val.substr(lt + 1, gt - lt - 1));
+                                                if (tdims.size() >= 1 && !tdims[0].empty()) pass.cs_threads_x = tdims[0];
+                                                if (tdims.size() >= 2 && !tdims[1].empty()) pass.cs_threads_y = tdims[1];
+                                                if (tdims.size() >= 3 && !tdims[2].empty()) pass.cs_threads_z = tdims[2];
+                                            } else {
+                                                pass.cs_entry = cs_val;
+                                            }
+                                            pass.is_compute = !pass.cs_entry.empty();
+                                        }
+                                        if (kv.count("dispatchsizex")) {
+                                            pass.dispatch_x = static_cast<uint32_t>(std::max(1.0, std::floor(eval_dim_expr(kv["dispatchsizex"], buf_w, buf_h))));
+                                        }
+                                        if (kv.count("dispatchsizey")) {
+                                            pass.dispatch_y = static_cast<uint32_t>(std::max(1.0, std::floor(eval_dim_expr(kv["dispatchsizey"], buf_w, buf_h))));
+                                        }
+                                        if (kv.count("dispatchsizez")) {
+                                            pass.dispatch_z = static_cast<uint32_t>(std::max(1.0, std::floor(eval_dim_expr(kv["dispatchsizez"], buf_w, buf_h))));
+                                        }
                                         if (kv.count("rendertarget")) pass.render_targets.push_back(kv["rendertarget"]);
                                         for (int rt = 0; rt < 8; ++rt) {
                                             std::string rk = "rendertarget" + std::to_string(rt);
@@ -1895,7 +2668,7 @@ bool parse_reshade_or_hlsl_program(
                                         if (kv.count("srgbwriteenable")) {
                                             pass.srgb_write = (to_lower_copy(kv["srgbwriteenable"]) == "true");
                                         }
-                                        if (!pass.ps_entry.empty()) {
+                                        if (!pass.ps_entry.empty() || !pass.cs_entry.empty()) {
                                             out_prog.passes.push_back(std::move(pass));
                                         }
                                         p = pb + 1;
@@ -1986,11 +2759,113 @@ bool parse_reshade_or_hlsl_program(
     }
 
     std::string raw_hlsl = hlsl.str();
-    raw_hlsl = rewrite_sampler_function_params(raw_hlsl);
     raw_hlsl = rewrite_tex2d_offset_and_gather(raw_hlsl, sampler_to_tex);
+    raw_hlsl = rewrite_sampler_function_params(raw_hlsl);
+    raw_hlsl = rewrite_member_array_brace_assign(raw_hlsl);
+    raw_hlsl = rewrite_reshade_atomics(raw_hlsl);
+    // Zero-initialize local struct declarations without an initializer (ReShade FX auto-zeros locals; FXC throws X3508 on inout structs)
+    {
+        std::unordered_set<std::string> struct_names;
+        for (size_t p = 0; p < raw_hlsl.size();) {
+            if (raw_hlsl[p] == '"') {
+                ++p;
+                while (p < raw_hlsl.size()) {
+                    if (raw_hlsl[p] == '\\' && p + 1 < raw_hlsl.size()) p += 2;
+                    else if (raw_hlsl[p++] == '"') break;
+                }
+            } else if (starts_with_word(raw_hlsl, p, "struct")) {
+                size_t j = skip_ws_and_comments(raw_hlsl, p + 6);
+                size_t ns = j;
+                while (j < raw_hlsl.size() && is_ident_char(raw_hlsl[j])) ++j;
+                std::string sname = raw_hlsl.substr(ns, j - ns);
+                size_t ob = skip_ws_and_comments(raw_hlsl, j);
+                if (!sname.empty() && ob < raw_hlsl.size() && raw_hlsl[ob] == '{') {
+                    struct_names.insert(sname);
+                }
+                p = j;
+            } else {
+                ++p;
+            }
+        }
+        if (!struct_names.empty()) {
+            std::string zi;
+            zi.reserve(raw_hlsl.size() + 256);
+            int bdepth = 0;
+            int struct_brace = -1;
+            bool at_stmt = true;
+            for (size_t p = 0; p < raw_hlsl.size();) {
+                if (raw_hlsl[p] == '"') {
+                    zi.push_back(raw_hlsl[p++]);
+                    while (p < raw_hlsl.size()) {
+                        char c = raw_hlsl[p++];
+                        zi.push_back(c);
+                        if (c == '\\' && p < raw_hlsl.size()) zi.push_back(raw_hlsl[p++]);
+                        else if (c == '"') break;
+                    }
+                    at_stmt = false;
+                } else if (raw_hlsl[p] == '/' && p + 1 < raw_hlsl.size() && raw_hlsl[p + 1] == '/') {
+                    size_t nl = raw_hlsl.find('\n', p);
+                    size_t end_c = (nl == std::string::npos) ? raw_hlsl.size() : (nl + 1);
+                    zi.append(raw_hlsl, p, end_c - p);
+                    p = end_c;
+                } else if (raw_hlsl[p] == '/' && p + 1 < raw_hlsl.size() && raw_hlsl[p + 1] == '*') {
+                    size_t ec = raw_hlsl.find("*/", p + 2);
+                    size_t end_c = (ec == std::string::npos) ? raw_hlsl.size() : (ec + 2);
+                    zi.append(raw_hlsl, p, end_c - p);
+                    p = end_c;
+                } else if (starts_with_word(raw_hlsl, p, "struct")) {
+                    zi.append(raw_hlsl, p, 6);
+                    p += 6;
+                    size_t j = skip_ws_and_comments(raw_hlsl, p);
+                    while (j < raw_hlsl.size() && is_ident_char(raw_hlsl[j])) ++j;
+                    j = skip_ws_and_comments(raw_hlsl, j);
+                    if (j < raw_hlsl.size() && raw_hlsl[j] == '{') {
+                        struct_brace = bdepth + 1;
+                    }
+                    at_stmt = false;
+                } else if (is_ident_start(raw_hlsl[p])) {
+                    size_t st = p;
+                    while (p < raw_hlsl.size() && is_ident_char(raw_hlsl[p])) ++p;
+                    std::string tok = raw_hlsl.substr(st, p - st);
+                    if (at_stmt && bdepth > 0 && struct_brace < 0 && struct_names.count(tok)) {
+                        size_t j = skip_ws_and_comments(raw_hlsl, p);
+                        size_t vn_s = j;
+                        if (j < raw_hlsl.size() && is_ident_start(raw_hlsl[j])) {
+                            while (j < raw_hlsl.size() && is_ident_char(raw_hlsl[j])) ++j;
+                            size_t after_v = skip_ws_and_comments(raw_hlsl, j);
+                            if (after_v < raw_hlsl.size() && raw_hlsl[after_v] == ';') {
+                                std::string vname = raw_hlsl.substr(vn_s, j - vn_s);
+                                zi += tok + " " + vname + " = (" + tok + ")0;";
+                                p = after_v + 1;
+                                at_stmt = true;
+                                continue;
+                            }
+                        }
+                    }
+                    zi += tok;
+                    at_stmt = (tok == "else");
+                } else {
+                    char c = raw_hlsl[p++];
+                    zi.push_back(c);
+                    if (std::isspace(static_cast<unsigned char>(c))) continue;
+                    if (c == '{') { ++bdepth; at_stmt = true; }
+                    else if (c == '}') {
+                        if (bdepth == struct_brace) struct_brace = -1;
+                        if (bdepth > 0) --bdepth;
+                        at_stmt = true;
+                    } else if (c == ';') {
+                        at_stmt = true;
+                    } else {
+                        at_stmt = false;
+                    }
+                }
+            }
+            raw_hlsl = std::move(zi);
+        }
+    }
 
     if (dialect == ShaderDialect::ReShadeFx) {
-        out_prog.hlsl_body = build_reshade_preamble(out_prog, buf_w, buf_h) + "\n" + raw_hlsl;
+        out_prog.hlsl_body = build_reshade_preamble(out_prog, raw_hlsl, buf_w, buf_h) + "\n" + raw_hlsl;
     } else {
         // Raw HLSL: inject fallback viewport/time globals and fullscreen VS if missing
         std::ostringstream prefix;
@@ -2814,6 +3689,21 @@ bool compile_hlsl_blob(
     if (FAILED(hr)) {
         if (err_blob) {
             out_error = std::string(static_cast<const char *>(err_blob->GetBufferPointer()), err_blob->GetBufferSize());
+            size_t err_pos = out_error.find(": error ");
+            if (err_pos != std::string::npos) {
+                size_t lp = out_error.rfind('(', err_pos);
+                if (lp != std::string::npos) {
+                    int err_line = std::atoi(out_error.c_str() + lp + 1);
+                    if (err_line > 0) {
+                        std::istringstream ls(hlsl);
+                        std::string ln_txt;
+                        for (int k = 1; k <= err_line && std::getline(ls, ln_txt); ++k) {}
+                        if (!ln_txt.empty()) {
+                            out_error += " | L" + std::to_string(err_line) + ": " + trim_copy(ln_txt);
+                        }
+                    }
+                }
+            }
         } else {
             out_error = "D3DCompile failed with HRESULT 0x" + std::to_string(static_cast<unsigned long>(hr));
         }
@@ -2952,18 +3842,24 @@ void reflect_pass_resources(
     // Build lookup maps
     std::unordered_map<std::string, int> rt_index_map;
     for (size_t i = 0; i < runtime.custom_rts.size(); ++i) {
-        rt_index_map[runtime.custom_rts[i].spec.name] = static_cast<int>(i);
+        if (runtime.custom_rts[i]) {
+            rt_index_map[runtime.custom_rts[i]->spec.name] = static_cast<int>(i);
+        }
     }
     std::unordered_map<std::string, const ParsedSamplerDecl *> sampler_map;
     for (const auto &s : prog.samplers) {
         sampler_map[s.name] = &s;
+    }
+    std::unordered_map<std::string, const ParsedStorageDecl *> storage_map;
+    for (const auto &st : prog.storages) {
+        storage_map[st.name] = &st;
     }
     std::unordered_map<std::string, const ParsedUniformInfo *> uniform_map;
     for (const auto &u : prog.uniforms_meta) {
         uniform_map[u.name] = &u;
     }
 
-    // Discover resource bind slots (`tN`, `sN`, `bN`)
+    // Discover resource bind slots (`tN`, `sN`, `uN`, `bN`)
     std::vector<std::pair<uint32_t, std::string>> cbuffer_slots;
     for (UINT r = 0; r < sdesc.BoundResources; ++r) {
         D3D11_SHADER_INPUT_BIND_DESC bdesc{};
@@ -3007,6 +3903,21 @@ void reflect_pass_resources(
                 sslot.filter_mode = 1;
             }
             out_pass.sampler_slots.push_back(std::move(sslot));
+        } else if (bdesc.Type == D3D_SIT_UAV_RWTYPED) {
+            ReflectedUavSlot uslot;
+            uslot.bind_point = bdesc.BindPoint;
+            uslot.hlsl_name = rname;
+            std::string stripped = rname;
+            if (stripped.rfind("__sl_uav_", 0) == 0) stripped = stripped.substr(9);
+            auto stit = storage_map.find(stripped);
+            if (stit != storage_map.end()) {
+                uslot.mip_level = stit->second->mip_level;
+                auto rtit = rt_index_map.find(stit->second->tex_name);
+                if (rtit != rt_index_map.end()) {
+                    uslot.custom_rt_index = rtit->second;
+                }
+            }
+            out_pass.uav_slots.push_back(std::move(uslot));
         }
     }
 
@@ -3071,16 +3982,167 @@ void reflect_pass_resources(
 
 // -------------------- CompiledEffectRuntime --------------------
 
+static std::filesystem::path find_reshade_texture_file(const std::string &source_file, const std::filesystem::path &shader_dir) {
+    if (source_file.empty()) return {};
+    std::error_code ec;
+    std::filesystem::path rel(source_file);
+    if (rel.is_absolute() && std::filesystem::exists(rel, ec) && std::filesystem::is_regular_file(rel, ec)) {
+        return rel;
+    }
+
+    std::vector<std::filesystem::path> roots;
+    if (!shader_dir.empty()) {
+        std::filesystem::path d = shader_dir;
+        for (int k = 0; k < 4 && !d.empty(); ++k) {
+            roots.push_back(d);
+            roots.push_back(d / "Textures");
+            roots.push_back(d / "textures");
+            roots.push_back(d / "reshade-shaders" / "Textures");
+            roots.push_back(d / "Shaders");
+            roots.push_back(d / "shaders");
+            d = d.parent_path();
+        }
+    }
+    wchar_t exe_buf[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+        std::filesystem::path ed = std::filesystem::path(exe_buf).parent_path();
+        for (int up = 0; up < 3 && !ed.empty(); ++up) {
+            roots.push_back(ed / "reshade-shaders" / "Textures");
+            roots.push_back(ed / "Textures");
+            roots.push_back(ed / "textures");
+            roots.push_back(ed / "reshade-shaders" / "Shaders");
+            roots.push_back(ed / "Shaders");
+            roots.push_back(ed / "shaders");
+            ed = ed.parent_path();
+        }
+    }
+
+    for (const auto &r : roots) {
+        if (r.empty() || !std::filesystem::exists(r, ec)) continue;
+        std::filesystem::path candidate = r / rel;
+        if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
+            return candidate;
+        }
+    }
+
+    std::string target_fname = to_lower_copy(rel.filename().string());
+    for (const auto &r : roots) {
+        if (r.empty() || !std::filesystem::exists(r, ec) || !std::filesystem::is_directory(r, ec)) continue;
+        for (const auto &entry : std::filesystem::recursive_directory_iterator(
+                 r, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            if (to_lower_copy(entry.path().filename().string()) == target_fname) {
+                return entry.path();
+            }
+        }
+    }
+    return {};
+}
+
 bool CompiledEffectRuntime::ensure_custom_rts(ID3D11Device *device, uint32_t main_w, uint32_t main_h) {
     if (!device || main_w == 0 || main_h == 0) return false;
 
-    for (auto &rt : custom_rts) {
+    for (auto &rt_ptr : custom_rts) {
+        if (!rt_ptr) continue;
+        auto &rt = *rt_ptr;
+        if (!rt.spec.source_file.empty()) {
+            if (rt.srv && rt.is_static_texture) continue;
+            std::filesystem::path tex_path = find_reshade_texture_file(rt.spec.source_file, rt.spec.shader_dir);
+            if (!tex_path.empty()) {
+                std::ifstream in(tex_path, std::ios::binary | std::ios::ate);
+                if (in.is_open()) {
+                    std::streamsize sz = in.tellg();
+                    if (sz > 0 && sz < 128 * 1024 * 1024) {
+                        in.seekg(0, std::ios::beg);
+                        std::vector<unsigned char> bytes(static_cast<size_t>(sz));
+                        if (in.read(reinterpret_cast<char *>(bytes.data()), sz)) {
+                            int w = 0, h = 0, comp = 0;
+                            unsigned char *rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
+                            if (rgba && w > 0 && h > 0) {
+                                D3D11_TEXTURE2D_DESC td{};
+                                td.Width = static_cast<UINT>(w);
+                                td.Height = static_cast<UINT>(h);
+                                td.MipLevels = 1;
+                                td.ArraySize = 1;
+                                td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                                td.SampleDesc.Count = 1;
+                                td.Usage = D3D11_USAGE_IMMUTABLE;
+                                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+                                D3D11_SUBRESOURCE_DATA init{};
+                                init.pSysMem = rgba;
+                                init.SysMemPitch = static_cast<UINT>(w) * 4u;
+
+                                rt.texture.Reset();
+                                rt.rtv.Reset();
+                                rt.srv.Reset();
+                                if (SUCCEEDED(device->CreateTexture2D(&td, &init, &rt.texture)) && rt.texture) {
+                                    device->CreateShaderResourceView(rt.texture.Get(), nullptr, &rt.srv);
+                                    rt.cur_width = static_cast<uint32_t>(w);
+                                    rt.cur_height = static_cast<uint32_t>(h);
+                                    rt.is_static_texture = true;
+                                }
+                            }
+                            if (rgba) stbi_image_free(rgba);
+                            if (rt.srv) continue;
+                        }
+                    }
+                }
+            }
+        }
         uint32_t target_w = rt.spec.explicit_width > 0
             ? rt.spec.explicit_width
             : std::max(1u, static_cast<uint32_t>(std::llround(main_w * rt.spec.width_scale)));
         uint32_t target_h = rt.spec.explicit_height > 0
             ? rt.spec.explicit_height
             : std::max(1u, static_cast<uint32_t>(std::llround(main_h * rt.spec.height_scale)));
+
+        if (rt.spec.is_3d) {
+            uint32_t target_d = std::max(1u, rt.spec.explicit_depth);
+            if (rt.texture3d && rt.srv && rt.cur_width == target_w && rt.cur_height == target_h && rt.cur_depth == target_d) {
+                continue;
+            }
+            rt.texture.Reset();
+            rt.texture3d.Reset();
+            rt.rtv.Reset();
+            rt.srv.Reset();
+            rt.uavs.clear();
+
+            UINT mips = std::max(1u, rt.spec.mip_levels);
+            D3D11_TEXTURE3D_DESC td3{};
+            td3.Width = target_w;
+            td3.Height = target_h;
+            td3.Depth = target_d;
+            td3.MipLevels = mips;
+            td3.Format = rt.spec.format;
+            td3.Usage = D3D11_USAGE_DEFAULT;
+            td3.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (rt.spec.needs_uav) {
+                td3.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+            }
+            if (FAILED(device->CreateTexture3D(&td3, nullptr, &rt.texture3d))) {
+                return false;
+            }
+            if (FAILED(device->CreateShaderResourceView(rt.texture3d.Get(), nullptr, &rt.srv))) {
+                return false;
+            }
+            if (rt.spec.needs_uav && (td3.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
+                rt.uavs.resize(mips);
+                for (UINT m = 0; m < mips; ++m) {
+                    D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+                    uavd.Format = rt.spec.format;
+                    uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D;
+                    uavd.Texture3D.MipSlice = m;
+                    uavd.Texture3D.FirstWSlice = 0;
+                    uavd.Texture3D.WSize = std::max(1u, target_d >> m);
+                    device->CreateUnorderedAccessView(rt.texture3d.Get(), &uavd, &rt.uavs[m]);
+                }
+            }
+            rt.cur_width = target_w;
+            rt.cur_height = target_h;
+            rt.cur_depth = target_d;
+            continue;
+        }
 
         if (rt.texture && rt.rtv && rt.srv && rt.cur_width == target_w && rt.cur_height == target_h) {
             continue;
@@ -3089,20 +4151,48 @@ bool CompiledEffectRuntime::ensure_custom_rts(ID3D11Device *device, uint32_t mai
         rt.texture.Reset();
         rt.rtv.Reset();
         rt.srv.Reset();
+        rt.uavs.clear();
 
+        UINT mips = std::max(1u, rt.spec.mip_levels);
         D3D11_TEXTURE2D_DESC td{};
         td.Width = target_w;
         td.Height = target_h;
-        td.MipLevels = 1;
+        td.MipLevels = mips;
         td.ArraySize = 1;
         td.Format = rt.spec.format;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (rt.spec.needs_uav) {
+            td.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+        }
+        if (mips > 1) {
+            td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        }
 
-        if (FAILED(device->CreateTexture2D(&td, nullptr, &rt.texture))) return false;
+        if (FAILED(device->CreateTexture2D(&td, nullptr, &rt.texture))) {
+            td.MiscFlags = 0;
+            if (FAILED(device->CreateTexture2D(&td, nullptr, &rt.texture))) {
+                if (rt.spec.needs_uav) {
+                    td.BindFlags &= ~D3D11_BIND_UNORDERED_ACCESS;
+                    if (FAILED(device->CreateTexture2D(&td, nullptr, &rt.texture))) return false;
+                } else {
+                    return false;
+                }
+            }
+        }
         if (FAILED(device->CreateRenderTargetView(rt.texture.Get(), nullptr, &rt.rtv))) return false;
         if (FAILED(device->CreateShaderResourceView(rt.texture.Get(), nullptr, &rt.srv))) return false;
+        if (rt.spec.needs_uav && (td.BindFlags & D3D11_BIND_UNORDERED_ACCESS)) {
+            rt.uavs.resize(mips);
+            for (UINT m = 0; m < mips; ++m) {
+                D3D11_UNORDERED_ACCESS_VIEW_DESC uavd{};
+                uavd.Format = rt.spec.format;
+                uavd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+                uavd.Texture2D.MipSlice = m;
+                device->CreateUnorderedAccessView(rt.texture.Get(), &uavd, &rt.uavs[m]);
+            }
+        }
         rt.cur_width = target_w;
         rt.cur_height = target_h;
     }
@@ -3133,7 +4223,8 @@ bool UniversalHlslParser::parse_and_compile_shader_file(
     uint32_t initial_height,
     gui::ShaderLabEffect &out_effect,
     CompiledEffectRuntime &out_runtime,
-    std::string &out_error)
+    std::string &out_error,
+    SharedRtPool *shared_pool)
 {
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) {
@@ -3154,8 +4245,709 @@ bool UniversalHlslParser::parse_and_compile_shader_file(
         initial_height,
         out_effect,
         out_runtime,
-        out_error
+        out_error,
+        shared_pool
     );
+}
+
+bool parse_and_compile_reshade_official(
+    ID3D11Device *device,
+    const std::string &source,
+    const std::filesystem::path &virtual_path,
+    uint32_t initial_width,
+    uint32_t initial_height,
+    gui::ShaderLabEffect &out_effect,
+    CompiledEffectRuntime &out_runtime,
+    std::string &out_error,
+    SharedRtPool *shared_pool,
+    bool metadata_only = false)
+{
+    const uint32_t eff_w = std::max(1u, initial_width);
+    const uint32_t eff_h = std::max(1u, initial_height);
+
+    reshadefx::preprocessor pp;
+    pp.add_macro_definition("__RESHADE__", "60000");
+    pp.add_macro_definition("__RESHADE_PERMUTATION__", "0");
+    pp.add_macro_definition("__RESHADE_PERFORMANCE_MODE__", "0");
+    pp.add_macro_definition("__VENDOR__", "0x10DE");
+    pp.add_macro_definition("__DEVICE__", "0");
+    pp.add_macro_definition("__RENDERER__", "0xb000");
+    pp.add_macro_definition("__APPLICATION__", "0");
+    pp.add_macro_definition("BUFFER_WIDTH", std::to_string(eff_w));
+    pp.add_macro_definition("BUFFER_HEIGHT", std::to_string(eff_h));
+    pp.add_macro_definition("BUFFER_RCP_WIDTH", "(1.0 / BUFFER_WIDTH)");
+    pp.add_macro_definition("BUFFER_RCP_HEIGHT", "(1.0 / BUFFER_HEIGHT)");
+    pp.add_macro_definition("BUFFER_COLOR_SPACE", "1");
+    pp.add_macro_definition("BUFFER_COLOR_FORMAT", "28");
+    pp.add_macro_definition("BUFFER_COLOR_BIT_DEPTH", "8");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN", "0");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_IS_REVERSED", "0");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_IS_LOGARITHMIC", "0");
+    pp.add_macro_definition("RESHADE_DEPTH_LINEARIZATION_FAR_PLANE", "1000.0");
+    pp.add_macro_definition("RESHADE_DEPTH_MULTIPLIER", "1");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_X_SCALE", "1");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_Y_SCALE", "1");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_X_OFFSET", "0");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_Y_OFFSET", "0");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_X_PIXEL_OFFSET", "0");
+    pp.add_macro_definition("RESHADE_DEPTH_INPUT_Y_PIXEL_OFFSET", "0");
+    for (const auto &kv : ReShadeAddonHost::get().get_preprocessor_definitions()) {
+        if (!kv.first.empty()) pp.add_macro_definition(kv.first, kv.second);
+    }
+
+    auto add_inc_unique = [&](const std::filesystem::path &p) {
+        std::error_code ec;
+        if (!p.empty() && std::filesystem::exists(p, ec) && std::filesystem::is_directory(p, ec)) {
+            pp.add_include_path(p);
+        }
+    };
+    std::filesystem::path cur_dir = virtual_path.parent_path();
+    for (int k = 0; k < 4 && !cur_dir.empty(); ++k) {
+        add_inc_unique(cur_dir);
+        add_inc_unique(cur_dir / "Shaders");
+        add_inc_unique(cur_dir / "shaders");
+        add_inc_unique(cur_dir / "reshade-shaders" / "Shaders");
+        cur_dir = cur_dir.parent_path();
+    }
+    wchar_t exe_buf[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+        std::filesystem::path ed = std::filesystem::path(exe_buf).parent_path();
+        for (int up = 0; up < 3 && !ed.empty(); ++up) {
+            add_inc_unique(ed / "shaders");
+            add_inc_unique(ed / "Shaders");
+            add_inc_unique(ed / "reshade-shaders" / "Shaders");
+            add_inc_unique(ed / "shaders" / "reshade-shaders" / "Shaders");
+            ed = ed.parent_path();
+        }
+    }
+
+    pp.append_string(
+        "#define tex2Doffset(s, coords, offset) tex2D(s, coords, offset)\n"
+        "#define tex2Dlodoffset(s, coords, offset) tex2Dlod(s, coords, offset)\n"
+        "#define tex2Dgather(s, t, c) tex2Dgather##c(s, t)\n"
+        "#define tex2Dgatheroffset(s, t, o, c) tex2Dgather##c(s, t, o)\n"
+        "#define tex2Dgather0 tex2DgatherR\n"
+        "#define tex2Dgather1 tex2DgatherG\n"
+        "#define tex2Dgather2 tex2DgatherB\n"
+        "#define tex2Dgather3 tex2DgatherA\n");
+
+    // Stage fallback ReShade.fxh / ReShadeUI.fxh last so shaders without bundled headers still compile cleanly
+    {
+        std::error_code ec;
+        std::filesystem::path fb_dir = std::filesystem::temp_directory_path(ec) / "shaderlab_reshade_fallback";
+        if (!ec) {
+            std::filesystem::create_directories(fb_dir, ec);
+            auto ensure_hdr = [&](const char *fname, const char *body) {
+                std::filesystem::path p = fb_dir / fname;
+                if (!std::filesystem::exists(p, ec)) {
+                    std::ofstream ofs(p, std::ios::binary);
+                    if (ofs.is_open()) ofs << body << "\n";
+                }
+            };
+            ensure_hdr("ReShadeUI.fxh", kFallbackReShadeUiFxh);
+            ensure_hdr("ReShade.fxh", kFallbackReShadeFxh);
+            pp.add_include_path(fb_dir);
+        }
+    }
+
+    // reshadefx::preprocessor::append_string requires trailing '\n' and no UTF-8 BOM
+    std::string src_nl = source;
+    if (src_nl.size() >= 3 &&
+        static_cast<unsigned char>(src_nl[0]) == 0xEF &&
+        static_cast<unsigned char>(src_nl[1]) == 0xBB &&
+        static_cast<unsigned char>(src_nl[2]) == 0xBF) {
+        src_nl.erase(0, 3);
+    }
+    if (src_nl.empty() || src_nl.back() != '\n') {
+        src_nl.push_back('\n');
+    }
+
+    const bool pp_ok = pp.append_string(src_nl, virtual_path);
+    std::string compiler_errors = pp.errors();
+
+    std::unique_ptr<reshadefx::codegen> codegen(reshadefx::create_codegen_dxbc(50, false, false, 3));
+    reshadefx::parser parser;
+    const bool parsed_ok = parser.parse(pp.output(), codegen.get());
+    compiler_errors += parser.errors();
+
+    if (!pp_ok || !parsed_ok) {
+        out_error = compiler_errors.empty() ? "ReShade FX compilation failed." : compiler_errors;
+        return false;
+    }
+
+    const reshadefx::effect_module &mod = codegen->module();
+
+    auto find_ann = [](const std::vector<reshadefx::annotation> &anns, const char *key) -> const reshadefx::annotation * {
+        for (const auto &a : anns) {
+            if (a.name == key) return &a;
+        }
+        return nullptr;
+    };
+    auto ann_float = [&](const std::vector<reshadefx::annotation> &anns, const char *key, float def_v) -> float {
+        const auto *a = find_ann(anns, key);
+        if (!a) return def_v;
+        if (a->type.is_floating_point()) return a->value.as_float[0];
+        if (a->type.is_signed()) return static_cast<float>(a->value.as_int[0]);
+        if (a->type.is_integral()) return static_cast<float>(a->value.as_uint[0]);
+        return def_v;
+    };
+    auto ann_bool = [&](const std::vector<reshadefx::annotation> &anns, const char *key, bool def_v) -> bool {
+        const auto *a = find_ann(anns, key);
+        if (!a) return def_v;
+        if (a->type.is_floating_point()) return a->value.as_float[0] != 0.0f;
+        return a->value.as_uint[0] != 0;
+    };
+    auto ann_str = [&](const std::vector<reshadefx::annotation> &anns, const char *key) -> std::string {
+        const auto *a = find_ann(anns, key);
+        return (a && a->type.base == reshadefx::type::t_string) ? a->value.string_data : std::string{};
+    };
+
+    // Map module uniforms to UI uniforms + system uniform metadata
+    struct UniformSlotMeta {
+        int ui_index = -1;
+        SystemUniformSemantic sem = SystemUniformSemantic::None;
+        uint32_t offset = 0;
+        uint32_t size = 0;
+    };
+    std::unordered_map<std::string, UniformSlotMeta> uniform_name_meta;
+    std::unordered_map<uint32_t, UniformSlotMeta> uniform_offset_meta;
+
+    for (const auto &ru : mod.uniforms) {
+        UniformSlotMeta sm;
+        sm.offset = ru.offset;
+        sm.size = ru.size;
+
+        std::string src_ann = ann_str(ru.annotations, "source");
+        if (!src_ann.empty()) {
+            sm.sem = detect_system_semantic(src_ann);
+        } else if (!ann_bool(ru.annotations, "hidden", false)) {
+            gui::ShaderLabUniform u;
+            u.name = ru.name;
+            std::string ui_label = ann_str(ru.annotations, "ui_label");
+            u.label = ui_label.empty() ? ru.name : ui_label;
+            u.tooltip = ann_str(ru.annotations, "ui_tooltip");
+            u.category = ann_str(ru.annotations, "ui_category");
+            u.category_closed = ann_bool(ru.annotations, "ui_category_closed", false);
+            u.ui_type = to_lower_copy(ann_str(ru.annotations, "ui_type"));
+            u.ui_text = ann_str(ru.annotations, "ui_text");
+            u.vec_dim = static_cast<int>(std::clamp<unsigned int>(ru.type.rows, 1, 4));
+            u.step = std::max(0.0f, ann_float(ru.annotations, "ui_step", 0.01f));
+
+            auto get_init_f = [&](unsigned int idx) -> float {
+                if (!ru.has_initializer_value) return 0.0f;
+                if (ru.type.is_floating_point()) return ru.initializer_value.as_float[idx];
+                if (ru.type.is_signed()) return static_cast<float>(ru.initializer_value.as_int[idx]);
+                return static_cast<float>(ru.initializer_value.as_uint[idx]);
+            };
+            auto get_init_i = [&](unsigned int idx) -> int {
+                if (!ru.has_initializer_value) return 0;
+                if (ru.type.is_floating_point()) return static_cast<int>(std::llround(ru.initializer_value.as_float[idx]));
+                if (ru.type.is_signed()) return ru.initializer_value.as_int[idx];
+                return static_cast<int>(ru.initializer_value.as_uint[idx]);
+            };
+
+            std::string ui_items = ann_str(ru.annotations, "ui_items");
+            if (ru.type.base == reshadefx::type::t_bool) {
+                u.type = gui::ShaderLabUniform::Type::Bool;
+                u.bool_val = ru.has_initializer_value && (ru.initializer_value.as_uint[0] != 0);
+                u.default_bool = u.bool_val;
+            } else if (!ui_items.empty() || u.ui_type == "combo" || u.ui_type == "radio") {
+                u.type = gui::ShaderLabUniform::Type::Enum;
+                if (!ui_items.empty()) {
+                    size_t start = 0;
+                    while (start < ui_items.size()) {
+                        size_t nul = ui_items.find('\0', start);
+                        size_t end = (nul == std::string::npos) ? ui_items.size() : nul;
+                        std::string item = ui_items.substr(start, end - start);
+                        if (nul == std::string::npos) {
+                            size_t bs = 0;
+                            while (bs < item.size()) {
+                                size_t nx = item.find("\\0", bs);
+                                std::string sub = (nx == std::string::npos) ? item.substr(bs) : item.substr(bs, nx - bs);
+                                if (!sub.empty()) u.enum_items.push_back(sub);
+                                if (nx == std::string::npos) break;
+                                bs = nx + 2;
+                            }
+                            break;
+                        }
+                        if (!item.empty()) u.enum_items.push_back(item);
+                        start = end + 1;
+                    }
+                }
+                u.enum_selected = get_init_i(0);
+                if (!u.enum_items.empty()) {
+                    u.enum_selected = std::clamp(u.enum_selected, 0, static_cast<int>(u.enum_items.size()) - 1);
+                }
+                u.default_enum = u.enum_selected;
+            } else if (ru.type.is_integral()) {
+                u.type = gui::ShaderLabUniform::Type::Int;
+                u.int_val = get_init_i(0);
+                u.default_int = u.int_val;
+                for (int c = 0; c < u.vec_dim; ++c) {
+                    u.color_val[c] = static_cast<float>(get_init_i(static_cast<unsigned int>(c)));
+                    u.default_color[c] = u.color_val[c];
+                }
+                u.min_val = ann_float(ru.annotations, "ui_min", -1000.0f);
+                u.max_val = ann_float(ru.annotations, "ui_max", 1000.0f);
+            } else if (u.vec_dim >= 2) {
+                u.type = (u.vec_dim == 4) ? gui::ShaderLabUniform::Type::Color4 : gui::ShaderLabUniform::Type::Color3;
+                for (int c = 0; c < u.vec_dim; ++c) {
+                    u.color_val[c] = get_init_f(static_cast<unsigned int>(c));
+                    u.default_color[c] = u.color_val[c];
+                }
+                u.min_val = ann_float(ru.annotations, "ui_min", 0.0f);
+                u.max_val = ann_float(ru.annotations, "ui_max", 1.0f);
+            } else {
+                u.type = gui::ShaderLabUniform::Type::Float;
+                u.float_val = get_init_f(0);
+                u.default_float = u.float_val;
+                u.min_val = ann_float(ru.annotations, "ui_min", 0.0f);
+                u.max_val = ann_float(ru.annotations, "ui_max", 1.0f);
+            }
+
+            sm.ui_index = static_cast<int>(out_effect.uniforms.size());
+            out_effect.uniforms.push_back(std::move(u));
+        }
+
+        uniform_name_meta[ru.unique_name] = sm;
+        uniform_name_meta["_" + ru.unique_name] = sm;
+        uniform_name_meta[ru.name] = sm;
+        uniform_offset_meta[ru.offset] = sm;
+    }
+
+    // Build custom render targets and semantic texture table
+    struct ModTexInfo {
+        bool is_backbuffer = false;
+        bool is_depth = false;
+        int rt_index = -1;
+    };
+    std::unordered_map<std::string, ModTexInfo> tex_info_map;
+    for (const auto &rt : mod.textures) {
+        ModTexInfo mi;
+        std::string sem_low = to_lower_copy(rt.semantic);
+        if (sem_low == "color") {
+            mi.is_backbuffer = true;
+        } else if (sem_low == "depth") {
+            mi.is_depth = true;
+        } else {
+            auto crt = std::make_shared<CustomRenderTarget>();
+            crt->spec.name = rt.unique_name;
+            crt->spec.explicit_width = std::max(1u, rt.width);
+            crt->spec.explicit_height = std::max(1u, rt.height);
+            crt->spec.explicit_depth = std::max<uint32_t>(1u, rt.depth);
+            crt->spec.is_3d = (rt.type == reshadefx::texture_type::texture_3d);
+            crt->spec.mip_levels = std::max<uint32_t>(1u, rt.levels);
+            crt->spec.format = (rt.format != reshadefx::texture_format::unknown)
+                ? static_cast<DXGI_FORMAT>(static_cast<uint8_t>(rt.format))
+                : DXGI_FORMAT_R8G8B8A8_UNORM;
+            crt->spec.needs_uav = rt.storage_access;
+            crt->spec.source_file = ann_str(rt.annotations, "source");
+            crt->spec.shader_dir = virtual_path.parent_path();
+            const bool is_pooled = crt->spec.source_file.empty() && ann_bool(rt.annotations, "pooled", true);
+            if (shared_pool && is_pooled && !rt.unique_name.empty()) {
+                auto pit = shared_pool->find(rt.unique_name);
+                if (pit != shared_pool->end() && pit->second &&
+                    pit->second->spec.is_3d == crt->spec.is_3d &&
+                    pit->second->spec.format == crt->spec.format &&
+                    pit->second->spec.explicit_width == crt->spec.explicit_width &&
+                    pit->second->spec.explicit_height == crt->spec.explicit_height) {
+                    if (crt->spec.needs_uav && !pit->second->spec.needs_uav) {
+                        pit->second->spec.needs_uav = true;
+                        pit->second->texture.Reset();
+                        pit->second->texture3d.Reset();
+                        pit->second->rtv.Reset();
+                        pit->second->srv.Reset();
+                        pit->second->uavs.clear();
+                    }
+                    crt = pit->second;
+                } else {
+                    (*shared_pool)[rt.unique_name] = crt;
+                }
+            }
+            mi.rt_index = static_cast<int>(out_runtime.custom_rts.size());
+            out_runtime.custom_rts.push_back(std::move(crt));
+        }
+        tex_info_map[rt.unique_name] = mi;
+    }
+
+    if (!metadata_only && device && initial_width > 0 && initial_height > 0) {
+        out_runtime.ensure_custom_rts(device, initial_width, initial_height);
+    }
+
+    // Collect passes from enabled techniques (fallback to all if every technique defaulted disabled)
+    std::vector<const reshadefx::pass *> active_passes;
+    for (const auto &tech : mod.techniques) {
+        if (!ann_bool(tech.annotations, "enabled", true)) continue;
+        for (const auto &p : tech.passes) active_passes.push_back(&p);
+    }
+    if (active_passes.empty()) {
+        for (const auto &tech : mod.techniques) {
+            for (const auto &p : tech.passes) active_passes.push_back(&p);
+        }
+    }
+    if (active_passes.empty()) {
+        out_error = compiler_errors.empty() ? "No technique passes found in ReShade shader." : compiler_errors;
+        return false;
+    }
+    if (metadata_only) {
+        out_effect.pass_count = static_cast<int>(active_passes.size());
+        out_effect.compile_error.clear();
+        return true;
+    }
+
+    std::unordered_map<std::string, std::string> cso_cache;
+    auto compile_ep = [&](const std::string &ep, std::string &out_cso, std::string &err) -> bool {
+        auto it = cso_cache.find(ep);
+        if (it != cso_cache.end()) {
+            out_cso = it->second;
+            return true;
+        }
+        std::string cso, asm_str, ep_err;
+        if (!codegen->assemble_code_for_entry_point(ep, cso, asm_str, ep_err) || cso.empty()) {
+            err = ep_err.empty() ? ("Failed to assemble entry point '" + ep + "'") : ep_err;
+            return false;
+        }
+        if (!ep_err.empty()) {
+            std::istringstream wss(ep_err);
+            std::string wline;
+            std::string filtered;
+            while (std::getline(wss, wline)) {
+                if (wline.find("warning X3556") != std::string::npos ||
+                    wline.find("warning X3578") != std::string::npos ||
+                    wline.find("warning X3579") != std::string::npos ||
+                    wline.find("warning X3557") != std::string::npos ||
+                    wline.find("warning X4000") != std::string::npos ||
+                    wline.find("warning X4121") != std::string::npos ||
+                    wline.find("warning X4122") != std::string::npos ||
+                    wline.find("warning X3206") != std::string::npos) {
+                    continue;
+                }
+                if (!wline.empty() && wline != "\r") {
+                    if (!filtered.empty()) filtered.push_back('\n');
+                    filtered += wline;
+                }
+            }
+            if (!filtered.empty()) {
+                out_runtime.warnings.push_back(filtered);
+            }
+        }
+        cso_cache[ep] = cso;
+        out_cso = std::move(cso);
+        return true;
+    };
+
+    auto reflect_cbuffers = [&](const std::string &cso, CompiledShaderPass &out_pass) {
+        ComPtr<ID3D11ShaderReflection> refl;
+        if (FAILED(D3DReflect(cso.data(), cso.size(), IID_PPV_ARGS(&refl))) || !refl) return;
+        D3D11_SHADER_DESC sdesc{};
+        if (FAILED(refl->GetDesc(&sdesc))) return;
+        if (!out_pass.is_compute && out_pass.pixel_shader) {
+            for (UINT o = 0; o < sdesc.OutputParameters; ++o) {
+                D3D11_SIGNATURE_PARAMETER_DESC pdesc{};
+                if (SUCCEEDED(refl->GetOutputParameterDesc(o, &pdesc)) && pdesc.SemanticName &&
+                    (_stricmp(pdesc.SemanticName, "SV_Target") == 0 || _stricmp(pdesc.SemanticName, "COLOR") == 0) &&
+                    pdesc.SemanticIndex == 0 && (pdesc.Mask & 0x8) != 0) {
+                    out_pass.ps_outputs_alpha = true;
+                }
+            }
+        }
+        for (UINT r = 0; r < sdesc.BoundResources; ++r) {
+            D3D11_SHADER_INPUT_BIND_DESC bdesc{};
+            if (FAILED(refl->GetResourceBindingDesc(r, &bdesc)) || bdesc.Type != D3D_SIT_CBUFFER || !bdesc.Name) continue;
+            bool already_bound = false;
+            for (const auto &ex : out_pass.cbuffers) {
+                if (ex.bind_point == bdesc.BindPoint) { already_bound = true; break; }
+            }
+            if (already_bound) continue;
+
+            ID3D11ShaderReflectionConstantBuffer *cb = refl->GetConstantBufferByName(bdesc.Name);
+            if (!cb) continue;
+            D3D11_SHADER_BUFFER_DESC cbdesc{};
+            if (FAILED(cb->GetDesc(&cbdesc)) || cbdesc.Size == 0) continue;
+
+            ReflectedCBuffer rcb;
+            rcb.bind_point = bdesc.BindPoint;
+            rcb.byte_size = (cbdesc.Size + 15u) & ~15u;
+            for (UINT v = 0; v < cbdesc.Variables; ++v) {
+                ID3D11ShaderReflectionVariable *var = cb->GetVariableByIndex(v);
+                D3D11_SHADER_VARIABLE_DESC vdesc{};
+                if (!var || FAILED(var->GetDesc(&vdesc)) || !vdesc.Name) continue;
+
+                ReflectedUniformBinding ub;
+                ub.var_name = vdesc.Name;
+                ub.byte_offset = vdesc.StartOffset;
+                ub.byte_size = vdesc.Size;
+
+                ID3D11ShaderReflectionType *vtype = var->GetType();
+                D3D11_SHADER_TYPE_DESC tdesc{};
+                if (vtype && SUCCEEDED(vtype->GetDesc(&tdesc))) {
+                    ub.is_int = (tdesc.Type == D3D_SVT_INT);
+                    ub.is_uint = (tdesc.Type == D3D_SVT_UINT);
+                    ub.is_bool = (tdesc.Type == D3D_SVT_BOOL);
+                }
+
+                auto uit = uniform_name_meta.find(ub.var_name);
+                if (uit != uniform_name_meta.end()) {
+                    ub.ui_uniform_index = uit->second.ui_index;
+                    ub.system_semantic = uit->second.sem;
+                } else {
+                    auto oit = uniform_offset_meta.find(vdesc.StartOffset);
+                    if (oit != uniform_offset_meta.end()) {
+                        ub.ui_uniform_index = oit->second.ui_index;
+                        ub.system_semantic = oit->second.sem;
+                    }
+                }
+                rcb.bindings.push_back(std::move(ub));
+            }
+            D3D11_BUFFER_DESC cbd{};
+            cbd.ByteWidth = rcb.byte_size;
+            cbd.Usage = D3D11_USAGE_DYNAMIC;
+            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            cbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (SUCCEEDED(device->CreateBuffer(&cbd, nullptr, &rcb.buffer))) {
+                out_pass.cbuffers.push_back(std::move(rcb));
+            }
+        }
+    };
+
+    for (const reshadefx::pass *rp : active_passes) {
+        CompiledShaderPass pass;
+        pass.pass_name = rp->name;
+        pass.is_compute = !rp->cs_entry_point.empty();
+        pass.clear_rt = rp->clear_render_targets;
+        pass.srgb_write = rp->srgb_write_enable;
+        pass.generate_mipmaps = rp->generate_mipmaps;
+        pass.viewport_width = rp->viewport_width;
+        pass.viewport_height = rp->viewport_height;
+        pass.num_vertices = std::max(1u, rp->num_vertices);
+        switch (rp->topology) {
+            case reshadefx::primitive_topology::point_list: pass.topology = D3D11_PRIMITIVE_TOPOLOGY_POINTLIST; break;
+            case reshadefx::primitive_topology::line_list: pass.topology = D3D11_PRIMITIVE_TOPOLOGY_LINELIST; break;
+            case reshadefx::primitive_topology::line_strip: pass.topology = D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP; break;
+            case reshadefx::primitive_topology::triangle_strip: pass.topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; break;
+            default: pass.topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST; break;
+        }
+
+        if (pass.is_compute) {
+            std::string cs_cso, err;
+            if (!compile_ep(rp->cs_entry_point, cs_cso, err)) {
+                out_error = "Compute shader '" + rp->cs_entry_point + "' compile error:\n" + err;
+                return false;
+            }
+            if (FAILED(device->CreateComputeShader(cs_cso.data(), cs_cso.size(), nullptr, &pass.compute_shader))) {
+                out_error = "Failed to create ID3D11ComputeShader for pass " + rp->name;
+                return false;
+            }
+            pass.dispatch_x = std::max(1u, rp->viewport_width);
+            pass.dispatch_y = std::max(1u, rp->viewport_height);
+            pass.dispatch_z = std::max(1u, rp->viewport_dispatch_z);
+            pass.writes_to_main = false;
+            reflect_cbuffers(cs_cso, pass);
+        } else {
+            if (rp->vs_entry_point.empty() || rp->ps_entry_point.empty()) {
+                out_runtime.warnings.push_back("Skipping pass '" + rp->name + "' with missing VS/PS entry point.");
+                continue;
+            }
+            std::string vs_cso, ps_cso, err;
+            if (!compile_ep(rp->vs_entry_point, vs_cso, err)) {
+                out_error = "Vertex shader '" + rp->vs_entry_point + "' compile error:\n" + err;
+                return false;
+            }
+            if (!compile_ep(rp->ps_entry_point, ps_cso, err)) {
+                out_error = "Pixel shader '" + rp->ps_entry_point + "' compile error:\n" + err;
+                return false;
+            }
+            if (FAILED(device->CreateVertexShader(vs_cso.data(), vs_cso.size(), nullptr, &pass.vertex_shader))) {
+                out_error = "Failed to create ID3D11VertexShader for pass " + rp->name;
+                return false;
+            }
+            if (FAILED(device->CreatePixelShader(ps_cso.data(), ps_cso.size(), nullptr, &pass.pixel_shader))) {
+                out_error = "Failed to create ID3D11PixelShader for pass " + rp->name;
+                return false;
+            }
+            for (const auto &rt_name : rp->render_target_names) {
+                if (rt_name.empty()) continue;
+                auto tit = tex_info_map.find(rt_name);
+                if (tit != tex_info_map.end() && tit->second.rt_index >= 0) {
+                    pass.output_rt_indices.push_back(tit->second.rt_index);
+                }
+            }
+            pass.writes_to_main = pass.output_rt_indices.empty();
+            auto map_blend_factor = [](reshadefx::blend_factor f) -> D3D11_BLEND {
+                switch (f) {
+                    case reshadefx::blend_factor::zero: return D3D11_BLEND_ZERO;
+                    case reshadefx::blend_factor::one: return D3D11_BLEND_ONE;
+                    case reshadefx::blend_factor::source_color: return D3D11_BLEND_SRC_COLOR;
+                    case reshadefx::blend_factor::one_minus_source_color: return D3D11_BLEND_INV_SRC_COLOR;
+                    case reshadefx::blend_factor::dest_color: return D3D11_BLEND_DEST_COLOR;
+                    case reshadefx::blend_factor::one_minus_dest_color: return D3D11_BLEND_INV_DEST_COLOR;
+                    case reshadefx::blend_factor::source_alpha: return D3D11_BLEND_SRC_ALPHA;
+                    case reshadefx::blend_factor::one_minus_source_alpha: return D3D11_BLEND_INV_SRC_ALPHA;
+                    case reshadefx::blend_factor::dest_alpha: return D3D11_BLEND_DEST_ALPHA;
+                    case reshadefx::blend_factor::one_minus_dest_alpha: return D3D11_BLEND_INV_DEST_ALPHA;
+                    default: return D3D11_BLEND_ONE;
+                }
+            };
+            auto map_blend_op = [](reshadefx::blend_op op) -> D3D11_BLEND_OP {
+                switch (op) {
+                    case reshadefx::blend_op::subtract: return D3D11_BLEND_OP_SUBTRACT;
+                    case reshadefx::blend_op::reverse_subtract: return D3D11_BLEND_OP_REV_SUBTRACT;
+                    case reshadefx::blend_op::min: return D3D11_BLEND_OP_MIN;
+                    case reshadefx::blend_op::max: return D3D11_BLEND_OP_MAX;
+                    default: return D3D11_BLEND_OP_ADD;
+                }
+            };
+            bool any_custom_blend = false;
+            D3D11_BLEND_DESC bdesc{};
+            bdesc.IndependentBlendEnable = TRUE;
+            for (UINT bi = 0; bi < 8; ++bi) {
+                auto &rtb = bdesc.RenderTarget[bi];
+                rtb.BlendEnable = rp->blend_enable[bi] ? TRUE : FALSE;
+                rtb.SrcBlend = map_blend_factor(rp->source_color_blend_factor[bi]);
+                rtb.DestBlend = map_blend_factor(rp->dest_color_blend_factor[bi]);
+                rtb.BlendOp = map_blend_op(rp->color_blend_op[bi]);
+                rtb.SrcBlendAlpha = map_blend_factor(rp->source_alpha_blend_factor[bi]);
+                rtb.DestBlendAlpha = map_blend_factor(rp->dest_alpha_blend_factor[bi]);
+                rtb.BlendOpAlpha = map_blend_op(rp->alpha_blend_op[bi]);
+                uint8_t wm = rp->render_target_write_mask[bi] & 0x0F;
+                if (pass.writes_to_main && bi == 0) wm &= ~D3D11_COLOR_WRITE_ENABLE_ALPHA;
+                rtb.RenderTargetWriteMask = wm;
+                if (rtb.BlendEnable || (rp->render_target_write_mask[bi] & 0x0F) != 0x0F) {
+                    any_custom_blend = true;
+                }
+            }
+            if (any_custom_blend) {
+                if (SUCCEEDED(device->CreateBlendState(&bdesc, &pass.blend_state)) && pass.blend_state) {
+                    pass.has_custom_blend = true;
+                }
+            }
+            reflect_cbuffers(ps_cso, pass);
+            reflect_cbuffers(vs_cso, pass);
+        }
+
+        // Map texture, sampler, and storage bindings straight from reshadefx pass bindings
+        for (const auto &tb : rp->texture_bindings) {
+            if (tb.index >= mod.samplers.size()) continue;
+            const auto &smp = mod.samplers[tb.index];
+            ReflectedTextureSlot ts;
+            ts.bind_point = tb.entry_point_binding;
+            ts.hlsl_name = smp.unique_name;
+            auto tit = tex_info_map.find(smp.texture_name);
+            if (tit != tex_info_map.end()) {
+                if (tit->second.is_depth) {
+                    ts.kind = ReflectedTextureSlot::SourceKind::DepthBuffer;
+                } else if (tit->second.rt_index >= 0) {
+                    ts.kind = ReflectedTextureSlot::SourceKind::CustomRenderTarget;
+                    ts.custom_rt_index = tit->second.rt_index;
+                } else {
+                    ts.kind = ReflectedTextureSlot::SourceKind::MainInput;
+                }
+            } else {
+                ts.kind = ReflectedTextureSlot::SourceKind::MainInput;
+            }
+            pass.texture_slots.push_back(std::move(ts));
+        }
+
+        auto map_addr = [](reshadefx::texture_address_mode m) {
+            switch (m) {
+                case reshadefx::texture_address_mode::wrap: return 1;
+                case reshadefx::texture_address_mode::mirror: return 2;
+                case reshadefx::texture_address_mode::border: return 3;
+                default: return 0; // clamp
+            }
+        };
+        for (const auto &sb : rp->sampler_bindings) {
+            if (sb.index >= mod.samplers.size()) continue;
+            const auto &smp = mod.samplers[sb.index];
+            ReflectedSamplerSlot ss;
+            ss.bind_point = sb.entry_point_binding;
+            ss.hlsl_name = smp.unique_name;
+            ss.filter_mode = (smp.filter == reshadefx::filter_mode::min_mag_mip_point ||
+                              smp.filter == reshadefx::filter_mode::min_mag_point_mip_linear) ? 1 : 0;
+            ss.address_u = map_addr(smp.address_u);
+            ss.address_v = map_addr(smp.address_v);
+            pass.sampler_slots.push_back(std::move(ss));
+        }
+
+        for (const auto &stb : rp->storage_bindings) {
+            if (stb.index >= mod.storages.size()) continue;
+            const auto &st = mod.storages[stb.index];
+            ReflectedUavSlot us;
+            us.bind_point = stb.entry_point_binding;
+            us.hlsl_name = st.unique_name;
+            us.mip_level = st.level;
+            auto tit = tex_info_map.find(st.texture_name);
+            if (tit != tex_info_map.end()) {
+                us.custom_rt_index = tit->second.rt_index;
+            }
+            pass.uav_slots.push_back(std::move(us));
+        }
+
+        out_runtime.passes.push_back(std::move(pass));
+    }
+
+    out_effect.pass_count = static_cast<int>(out_runtime.passes.size());
+    out_effect.warnings = out_runtime.warnings;
+    out_effect.compile_error.clear();
+    out_runtime.compiled_width = initial_width;
+    out_runtime.compiled_height = initial_height;
+    out_runtime.valid = true;
+    return true;
+}
+
+bool UniversalHlslParser::parse_shader_metadata_file(
+    const std::filesystem::path &path,
+    uint32_t initial_width,
+    uint32_t initial_height,
+    gui::ShaderLabEffect &out_effect,
+    std::string &out_error)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        out_error = "Failed to open shader file: " + gui::to_utf8(path.wstring());
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    std::string source = ss.str();
+    ShaderDialect dialect = detect_dialect(path, source);
+
+    out_effect = gui::ShaderLabEffect{};
+    out_effect.name = path.stem().string();
+    if (out_effect.name.empty()) out_effect.name = "Custom Shader";
+    out_effect.file_path = gui::to_utf8(path.wstring());
+    out_effect.enabled = false;
+    switch (dialect) {
+        case ShaderDialect::ReShadeFx: out_effect.engine_type = "ReShade"; break;
+        case ShaderDialect::UnityShader: out_effect.engine_type = "Unity"; break;
+        case ShaderDialect::GodotGdShader: out_effect.engine_type = "Godot"; break;
+        default: out_effect.engine_type = "HLSL"; break;
+    }
+
+    if (dialect == ShaderDialect::ReShadeFx) {
+        CompiledEffectRuntime dummy_rt;
+        return parse_and_compile_reshade_official(
+            nullptr, source, path, initial_width, initial_height, out_effect, dummy_rt, out_error, nullptr, true);
+    }
+
+    ParsedShaderProgram prog;
+    std::vector<std::string> warnings;
+    bool parsed = false;
+    if (dialect == ShaderDialect::RawHlsl) {
+        Preprocessor pp(path, initial_width, initial_height, warnings);
+        std::string preprocessed = pp.run(source, path);
+        parsed = parse_reshade_or_hlsl_program(preprocessed, dialect, initial_width, initial_height, out_effect, prog, warnings);
+    } else if (dialect == ShaderDialect::UnityShader) {
+        parsed = parse_unity_shader_program(source, initial_width, initial_height, out_effect, prog, warnings);
+    } else if (dialect == ShaderDialect::GodotGdShader) {
+        parsed = parse_godot_gdshader_program(source, initial_width, initial_height, out_effect, prog, warnings);
+    }
+    if (!parsed || prog.passes.empty()) {
+        out_error = warnings.empty() ? "Failed to parse shader structure." : warnings.front();
+        return false;
+    }
+    out_effect.pass_count = static_cast<int>(prog.passes.size());
+    return true;
 }
 
 bool UniversalHlslParser::parse_and_compile_source(
@@ -3167,7 +4959,8 @@ bool UniversalHlslParser::parse_and_compile_source(
     uint32_t initial_height,
     gui::ShaderLabEffect &out_effect,
     CompiledEffectRuntime &out_runtime,
-    std::string &out_error)
+    std::string &out_error,
+    SharedRtPool *shared_pool)
 {
     if (!device) {
         out_error = "D3D11 device is null";
@@ -3196,10 +4989,25 @@ bool UniversalHlslParser::parse_and_compile_source(
     }
     out_runtime.engine_type = out_effect.engine_type;
 
+    if (dialect == ShaderDialect::ReShadeFx) {
+        return parse_and_compile_reshade_official(
+            device,
+            source,
+            virtual_path,
+            initial_width,
+            initial_height,
+            out_effect,
+            out_runtime,
+            out_error,
+            shared_pool,
+            false
+        );
+    }
+
     ParsedShaderProgram prog;
     bool parsed = false;
 
-    if (dialect == ShaderDialect::ReShadeFx || dialect == ShaderDialect::RawHlsl) {
+    if (dialect == ShaderDialect::RawHlsl) {
         Preprocessor pp(virtual_path, initial_width, initial_height, out_runtime.warnings);
         std::string preprocessed = pp.run(source, virtual_path);
         parsed = parse_reshade_or_hlsl_program(
@@ -3239,11 +5047,17 @@ bool UniversalHlslParser::parse_and_compile_source(
     }
 
     // Build custom render target list for non-backbuffer/non-depth textures
+    std::unordered_set<std::string> uav_tex_names;
+    for (const auto &st : prog.storages) {
+        uav_tex_names.insert(st.tex_name);
+    }
     std::unordered_map<std::string, int> rt_lookup;
     for (const auto &td : prog.textures) {
         if (!td.is_backbuffer && !td.is_depth) {
-            CustomRenderTarget crt;
-            crt.spec = td.rt_spec;
+            auto crt = std::make_shared<CustomRenderTarget>();
+            crt->spec = td.rt_spec;
+            crt->spec.needs_uav = (uav_tex_names.count(td.name) > 0);
+            crt->spec.shader_dir = virtual_path.parent_path();
             rt_lookup[td.name] = static_cast<int>(out_runtime.custom_rts.size());
             out_runtime.custom_rts.push_back(std::move(crt));
         }
@@ -3253,12 +5067,64 @@ bool UniversalHlslParser::parse_and_compile_source(
         out_runtime.ensure_custom_rts(device, initial_width, initial_height);
     }
 
+    auto inject_numthreads = [&](std::string src, const std::string &fn_name, uint32_t tx, uint32_t ty, uint32_t tz) -> std::string {
+        size_t pos = 0;
+        while ((pos = src.find(fn_name, pos)) != std::string::npos) {
+            bool left_ok = (pos == 0 || !is_ident_char(src[pos - 1]));
+            bool right_ok = (pos + fn_name.size() >= src.size() || !is_ident_char(src[pos + fn_name.size()]));
+            if (left_ok && right_ok) {
+                size_t lp = skip_ws_and_comments(src, pos + fn_name.size());
+                if (lp < src.size() && src[lp] == '(') {
+                    size_t rp = find_matching_delim(src, lp, '(', ')');
+                    if (rp != std::string::npos) {
+                        size_t after_rp = skip_ws_and_comments(src, rp + 1);
+                        if (after_rp < src.size() && src[after_rp] == '{') {
+                            size_t line_start = src.rfind('\n', pos);
+                            line_start = (line_start == std::string::npos) ? 0 : (line_start + 1);
+                            std::string attr = "[numthreads(" + std::to_string(tx) + ", " +
+                                               std::to_string(ty) + ", " + std::to_string(tz) + ")]\n";
+                            src.insert(line_start, attr);
+                            return src;
+                        }
+                    }
+                }
+            }
+            pos += fn_name.size();
+        }
+        return src;
+    };
+
     // Compile each pass to D3D11 SM 5.0 shaders and reflect uniforms/resources
     for (const auto &pdecl : prog.passes) {
         CompiledShaderPass pass;
         pass.pass_name = pdecl.pass_name;
+        pass.is_compute = pdecl.is_compute;
+        pass.dispatch_x = pdecl.dispatch_x;
+        pass.dispatch_y = pdecl.dispatch_y;
+        pass.dispatch_z = pdecl.dispatch_z;
         pass.clear_rt = pdecl.clear_rt;
         pass.srgb_write = pdecl.srgb_write;
+
+        if (pdecl.is_compute) {
+            uint32_t tx = static_cast<uint32_t>(std::max(1.0, std::floor(eval_dim_expr(pdecl.cs_threads_x, initial_width, initial_height))));
+            uint32_t ty = static_cast<uint32_t>(std::max(1.0, std::floor(eval_dim_expr(pdecl.cs_threads_y, initial_width, initial_height))));
+            uint32_t tz = static_cast<uint32_t>(std::max(1.0, std::floor(eval_dim_expr(pdecl.cs_threads_z, initial_width, initial_height))));
+            std::string cs_hlsl = inject_numthreads(prog.hlsl_body, pdecl.cs_entry, tx, ty, tz);
+            ComPtr<ID3DBlob> cs_blob;
+            std::string compile_err;
+            if (!compile_hlsl_blob(cs_hlsl, pdecl.cs_entry, "cs_5_0", cs_blob, compile_err)) {
+                out_error = "Compute shader '" + pdecl.cs_entry + "' compile error:\n" + compile_err;
+                return false;
+            }
+            if (FAILED(device->CreateComputeShader(cs_blob->GetBufferPointer(), cs_blob->GetBufferSize(), nullptr, &pass.compute_shader))) {
+                out_error = "Failed to create ID3D11ComputeShader for pass " + pdecl.pass_name;
+                return false;
+            }
+            pass.writes_to_main = false;
+            reflect_pass_resources(device, cs_blob.Get(), prog, pass, out_runtime);
+            out_runtime.passes.push_back(std::move(pass));
+            continue;
+        }
 
         ComPtr<ID3DBlob> vs_blob;
         ComPtr<ID3DBlob> ps_blob;
@@ -3302,6 +5168,11 @@ bool UniversalHlslParser::parse_and_compile_source(
         out_runtime.passes.push_back(std::move(pass));
     }
 
+    out_effect.pass_count = static_cast<int>(out_runtime.passes.size());
+    out_effect.warnings = out_runtime.warnings;
+    out_effect.compile_error.clear();
+    out_runtime.compiled_width = initial_width;
+    out_runtime.compiled_height = initial_height;
     out_runtime.valid = true;
     return true;
 }

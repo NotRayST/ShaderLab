@@ -13,6 +13,7 @@ void render_tab_bar(GuiManager &gui, float x_offset, float top_offset, float wid
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 3.0f));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.12f, 0.12f, 0.13f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_TabActive, gui.m_tab_line_color);
     ImGui::Begin("##PhotoshopDocumentTabBar", nullptr, flags);
 
     ImGuiTabBarFlags tab_bar_flags = ImGuiTabBarFlags_Reorderable |
@@ -117,10 +118,10 @@ void render_tab_bar(GuiManager &gui, float x_offset, float top_offset, float wid
     ImDrawList *draw = ImGui::GetWindowDrawList();
     draw->AddLine(ImVec2(x_offset, top_offset + gui.get_tab_bar_height() - 0.5f),
                   ImVec2(x_offset + width, top_offset + gui.get_tab_bar_height() - 0.5f),
-                  IM_COL32(36, 36, 40, 220), 1.0f);
+                  ImGui::ColorConvertFloat4ToU32(gui.m_tab_line_color), 1.0f);
 
     ImGui::End();
-    ImGui::PopStyleColor();
+    ImGui::PopStyleColor(2);
     ImGui::PopStyleVar();
 }
 

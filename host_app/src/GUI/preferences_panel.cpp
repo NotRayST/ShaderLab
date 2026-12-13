@@ -316,6 +316,7 @@ void apply_theme_preset(AppPreferences &prefs, int preset_index) {
         copy_imvec4(prefs.col_button, st.Colors[ImGuiCol_Button]);
         copy_imvec4(prefs.col_text, st.Colors[ImGuiCol_Text]);
         copy_imvec4(prefs.col_border, st.Colors[ImGuiCol_Border]);
+        copy_imvec4(prefs.col_tab_line, st.Colors[ImGuiCol_Border]);
         prefs.ui_rounding = 3.0f;
         prefs.ui_border_size = 1.0f;
         break;
@@ -329,6 +330,7 @@ void apply_theme_preset(AppPreferences &prefs, int preset_index) {
         set_color4(prefs.col_button,    0.110f, 0.115f, 0.140f, 1.0f);
         set_color4(prefs.col_text,      0.935f, 0.945f, 0.965f, 1.0f);
         set_color4(prefs.col_border,    0.160f, 0.170f, 0.210f, 1.0f);
+        set_color4(prefs.col_tab_line,  0.220f, 0.225f, 0.250f, 1.0f);
         prefs.ui_rounding = 4.0f;
         prefs.ui_border_size = 1.0f;
         break;
@@ -341,6 +343,7 @@ void apply_theme_preset(AppPreferences &prefs, int preset_index) {
         set_color4(prefs.col_button,    0.263f, 0.298f, 0.369f, 1.0f);
         set_color4(prefs.col_text,      0.925f, 0.937f, 0.957f, 1.0f);
         set_color4(prefs.col_border,    0.298f, 0.337f, 0.416f, 1.0f);
+        set_color4(prefs.col_tab_line,  0.298f, 0.337f, 0.416f, 1.0f);
         prefs.ui_rounding = 4.0f;
         prefs.ui_border_size = 1.0f;
         break;
@@ -353,6 +356,7 @@ void apply_theme_preset(AppPreferences &prefs, int preset_index) {
         set_color4(prefs.col_button,    0.165f, 0.122f, 0.282f, 1.0f);
         set_color4(prefs.col_text,      0.910f, 0.960f, 1.000f, 1.0f);
         set_color4(prefs.col_border,    0.080f, 0.720f, 0.850f, 0.65f);
+        set_color4(prefs.col_tab_line,  0.267f, 0.267f, 0.267f, 1.0f);
         prefs.ui_rounding = 2.0f;
         prefs.ui_border_size = 1.0f;
         break;
@@ -365,6 +369,7 @@ void apply_theme_preset(AppPreferences &prefs, int preset_index) {
         set_color4(prefs.col_button,    0.820f, 0.831f, 0.851f, 1.0f);
         set_color4(prefs.col_text,      0.110f, 0.118f, 0.133f, 1.0f);
         set_color4(prefs.col_border,    0.675f, 0.690f, 0.718f, 1.0f);
+        set_color4(prefs.col_tab_line,  0.675f, 0.690f, 0.718f, 1.0f);
         prefs.ui_rounding = 3.0f;
         prefs.ui_border_size = 1.0f;
         break;
@@ -388,7 +393,7 @@ void apply_preferences_theme(const AppPreferences &prefs) {
     const float chrome_delta = is_light ? -0.04f : -0.03f;
 
     style.Colors[ImGuiCol_WindowBg]            = to_imvec4(prefs.col_window_bg);
-    style.Colors[ImGuiCol_ChildBg]             = to_imvec4(prefs.col_window_bg);
+    style.Colors[ImGuiCol_ChildBg]             = shift_color(prefs.col_window_bg, is_light ? -0.05f : -0.045f, 1.0f);
     style.Colors[ImGuiCol_PopupBg]             = shift_color(prefs.col_window_bg, is_light ? 0.04f : -0.02f, 0.98f);
     style.Colors[ImGuiCol_MenuBarBg]           = shift_color(prefs.col_window_bg, chrome_delta, 1.0f);
     style.Colors[ImGuiCol_TitleBg]             = shift_color(prefs.col_window_bg, chrome_delta, 1.0f);
@@ -423,7 +428,7 @@ void apply_preferences_theme(const AppPreferences &prefs) {
 
     style.Colors[ImGuiCol_Tab]                 = shift_color(prefs.col_window_bg, is_light ? -0.06f : 0.04f, 1.0f);
     style.Colors[ImGuiCol_TabHovered]          = mix_colors(prefs.col_window_bg, prefs.col_accent, is_light ? 0.28f : 0.70f, 1.0f);
-    style.Colors[ImGuiCol_TabActive]           = is_light ? mix_colors(prefs.col_window_bg, prefs.col_accent, 0.38f, 1.0f) : to_imvec4(prefs.col_accent, 1.0f);
+    style.Colors[ImGuiCol_TabActive]           = to_imvec4(prefs.col_tab_line, 1.0f);
     style.Colors[ImGuiCol_TabUnfocused]        = shift_color(prefs.col_window_bg, is_light ? -0.05f : 0.02f, 1.0f);
     style.Colors[ImGuiCol_TabUnfocusedActive]  = mix_colors(prefs.col_window_bg, prefs.col_accent, 0.55f, 1.0f);
 
@@ -434,12 +439,12 @@ void apply_preferences_theme(const AppPreferences &prefs) {
 
     const float r = std::clamp(prefs.ui_rounding, 0.0f, 12.0f);
     const float b = std::clamp(prefs.ui_border_size, 0.0f, 4.0f);
-    style.WindowRounding = r;
-    style.ChildRounding = r;
+    style.WindowRounding = 0.0f;
+    style.ChildRounding = 0.0f;
     style.FrameRounding = r;
-    style.PopupRounding = r;
+    style.PopupRounding = 0.0f;
     style.GrabRounding = r;
-    style.TabRounding = r;
+    style.TabRounding = 0.0f;
     style.ScrollbarRounding = std::max(r, 2.0f);
 
     style.WindowBorderSize = b;
@@ -589,6 +594,7 @@ bool save_preferences_json(const AppPreferences &prefs, const std::wstring &path
     write_rgba_json(ss, "col_button", prefs.col_button);
     write_rgba_json(ss, "col_text", prefs.col_text);
     write_rgba_json(ss, "col_border", prefs.col_border);
+    write_rgba_json(ss, "col_tab_line", prefs.col_tab_line);
     ss << "  \"ui_rounding\": " << prefs.ui_rounding << ",\n";
     ss << "  \"ui_border_size\": " << prefs.ui_border_size << ",\n";
     ss << "  \"panel_texture_path\": \"" << json_escape(str_utils::wide_to_utf8(prefs.panel_texture_path)) << "\",\n";
@@ -641,6 +647,7 @@ bool load_preferences_json(ID3D11Device *device, AppPreferences &prefs, const st
     read_rgba_json(json, "col_button", prefs.col_button);
     read_rgba_json(json, "col_text", prefs.col_text);
     read_rgba_json(json, "col_border", prefs.col_border);
+    read_rgba_json(json, "col_tab_line", prefs.col_tab_line);
 
     prefs.ui_rounding = std::clamp(read_float_key(json, "ui_rounding", prefs.ui_rounding), 0.0f, 12.0f);
     prefs.ui_border_size = std::clamp(read_float_key(json, "ui_border_size", prefs.ui_border_size), 0.0f, 4.0f);
@@ -733,7 +740,8 @@ bool render_preferences_tab(
                 { "Accent / Active",    prefs.col_accent,    "prefs_color_accent" },
                 { "Buttons",            prefs.col_button,    "prefs_color_button" },
                 { "Text",               prefs.col_text,      "prefs_color_text" },
-                { "Borders",            prefs.col_border,    "prefs_color_border" }
+                { "Borders",            prefs.col_border,    "prefs_color_border" },
+                { "Tab Bar Line",       prefs.col_tab_line,  "prefs_color_tab_line" }
             };
 
             for (const auto &row : color_rows) {

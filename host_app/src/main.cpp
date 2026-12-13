@@ -23,6 +23,7 @@ using CustomUI = gui::GuiManager;
 using ShaderLabEffect = gui::ShaderLabEffect;
 using ShaderLabUniform = gui::ShaderLabUniform;
 #include "effect_pipeline.h"
+#include "reshade_addon_host.h"
 #include "../../common/ipc_protocol.h"
 #include "../../common/depth_chunk.h"
 #include "../../common/depth_file.h"
@@ -180,8 +181,6 @@ struct ViewportHookContext {
     SharedControlBlock *block = nullptr;
     CustomUI *custom_ui = nullptr;
     uint32_t *last_synced_xform_ver = nullptr;
-    bool *req_layer_undo = nullptr;
-    bool *req_layer_redo = nullptr;
 };
 
 static uint64_t g_last_fullscreen_toggle_ms = 0;
@@ -269,21 +268,23 @@ static bool on_viewport_input_hook(void *user_data, UINT msg, WPARAM wParam, LPA
         // open preferences (ctrl+,)
         if (ctrl_down && !shift_down && !alt_down && wParam == VK_OEM_COMMA) {
             if (!was_down && ctx->custom_ui) {
-                ctx->custom_ui->select_right_panel_tab(5);
+                ctx->custom_ui->open_prefs_modal();
             }
             return true;
         }
 
-        // undo / redo raster eraser strokes (ctrl+z / ctrl+y / ctrl+shift+z)
-        if (ctrl_down && !alt_down && wParam == 'Z' && !shift_down) {
-            if (!was_down && ctx->req_layer_undo) {
-                *ctx->req_layer_undo = true;
+        // new blank image (ctrl+n)
+        if (ctrl_down && !shift_down && !alt_down && (wParam == 'N' || wParam == 'n')) {
+            if (!was_down && ctx->custom_ui) {
+                ctx->custom_ui->open_new_image_modal();
             }
             return true;
         }
-        if (ctrl_down && !alt_down && ((wParam == 'Y' && !shift_down) || (wParam == 'Z' && shift_down))) {
-            if (!was_down && ctx->req_layer_redo) {
-                *ctx->req_layer_redo = true;
+
+        // open image / project (ctrl+o)
+        if (ctrl_down && !shift_down && !alt_down && (wParam == 'O' || wParam == 'o')) {
+            if (!was_down && ctx->custom_ui) {
+                ctx->custom_ui->request_open_image_dialog();
             }
             return true;
         }
@@ -511,11 +512,25 @@ static int run_app(int argc, wchar_t **argv) {
     std::wstring display_image_name;
     std::wstring current_image_path;
 
-    struct LayerPixelSnapshot {
-        uint32_t layer_id = 0;
-        uint32_t width = 0;
-        uint32_t height = 0;
-        std::vector<uint8_t> rgba;
+    struct DocumentHistorySnapshot {
+        std::string action_name;
+        std::string coalesce_key;
+        std::wstring file_path;
+        LoadedImage image;
+        LayerStack layer_stack;
+        std::vector<ShaderLabEffect> effects;
+        int selected_effect_idx = 0;
+        std::vector<std::vector<ImVec2>> erase_strokes;
+        EraseTool::DocumentState erase_state;
+        uint32_t erase_step = 0;
+        uint32_t erase_count = 0;
+        bool depth_invert = false;
+        bool live_depth_peek = false;
+        bool master_bypass = false;
+        float angle = 0.0f;
+        bool flip_horizontal = false;
+        bool flip_vertical = false;
+        bool auto_scale_to_fit = true;
     };
 
     struct AppDocument {
@@ -528,12 +543,16 @@ static int run_app(int argc, wchar_t **argv) {
         LoadedImage image;
         LoadedImage original_image;
         LayerStack layer_stack;
-        std::vector<LayerPixelSnapshot> layer_undo_stack;
-        std::vector<LayerPixelSnapshot> layer_redo_stack;
+        std::vector<DocumentHistorySnapshot> history_undo;
+        std::vector<DocumentHistorySnapshot> history_redo;
+        std::string active_coalesce_key;
         float zoom = 1.0f;
         float pan_x = 0.0f;
         float pan_y = 0.0f;
         float angle = 0.0f;
+        bool flip_horizontal = false;
+        bool flip_vertical = false;
+        bool auto_scale_to_fit = true;
         bool viewport_initialized = false;
         std::vector<std::vector<ImVec2>> erase_strokes;
         std::vector<std::vector<std::vector<ImVec2>>> erase_undo_stack;
@@ -563,8 +582,6 @@ static int run_app(int argc, wchar_t **argv) {
     LayerCompositor layer_compositor;
     gui::AppPreferences prefs;
     bool confirmed_exit = false;
-    bool req_layer_undo = false;
-    bool req_layer_redo = false;
 
     uint32_t last_synced_xform_ver = 0;
 
@@ -575,8 +592,6 @@ static int run_app(int argc, wchar_t **argv) {
     vp_ctx.block = control_block;
     vp_ctx.custom_ui = &custom_ui;
     vp_ctx.last_synced_xform_ver = &last_synced_xform_ver;
-    vp_ctx.req_layer_undo = &req_layer_undo;
-    vp_ctx.req_layer_redo = &req_layer_redo;
 
     custom_ui.initialize(gfx.get_hwnd(), gfx.get_device(), gfx.get_context());
     std::vector<ShaderLabEffect> default_effects = custom_ui.get_effects();
@@ -612,6 +627,7 @@ static int run_app(int argc, wchar_t **argv) {
             cb_cfg.checker_color_b[c] = prefs.checker_col_b[c];
         }
         custom_ui.set_checkerboard_config(cb_cfg);
+        custom_ui.set_tab_line_color(ImVec4(prefs.col_tab_line[0], prefs.col_tab_line[1], prefs.col_tab_line[2], prefs.col_tab_line[3]));
     };
     sync_prefs_to_renderers();
 
@@ -635,6 +651,61 @@ static int run_app(int argc, wchar_t **argv) {
     custom_ui.set_viewport_callbacks(ui_vp_cb);
 
     pipeline.initialize(gfx.get_device());
+    custom_ui.set_effects(default_effects);
+
+    struct AsyncShaderScanState {
+        std::mutex mtx;
+        std::vector<ShaderLabEffect> pending;
+        std::atomic<bool> active{false};
+        std::atomic<bool> cancel{false};
+        std::atomic<bool> finished_event{false};
+        std::atomic<int> done{0};
+        std::atomic<int> total{0};
+        std::thread worker;
+
+        void start() {
+            stop();
+            cancel.store(false);
+            finished_event.store(false);
+            done.store(0);
+            total.store(0);
+            active.store(true);
+            worker = std::thread([this]() {
+                auto files = EffectPipeline::discover_shader_files();
+                total.store(static_cast<int>(files.size()));
+                for (const auto &p : files) {
+                    if (cancel.load()) break;
+                    ShaderLabEffect fx;
+                    std::string err;
+                    if (shaderlab::UniversalHlslParser::parse_shader_metadata_file(p, 1280, 720, fx, err)) {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        pending.push_back(std::move(fx));
+                    }
+                    done.fetch_add(1);
+                }
+                active.store(false);
+                finished_event.store(true);
+            });
+        }
+
+        void stop() {
+            cancel.store(true);
+            if (worker.joinable()) worker.join();
+            std::lock_guard<std::mutex> lk(mtx);
+            pending.clear();
+            active.store(false);
+        }
+
+        ~AsyncShaderScanState() { stop(); }
+    } async_shader_scan;
+    async_shader_scan.start();
+    shaderlab::ReShadeAddonHost::get().initialize(gfx.get_hwnd(), gfx.get_device(), gfx.get_context(), &custom_ui);
+    shaderlab::ReShadeAddonHost::get().set_reload_callback([&]() {
+        custom_ui.request_reload_shaders();
+    });
+    if (exe_file_path[0] != L'\0') {
+        shaderlab::ReShadeAddonHost::get().scan_and_load_addons(fs::path(exe_file_path).parent_path());
+    }
     gfx.add_input_hook(CustomUI::input_hook, &custom_ui);
     EraseTool::get().set_stage_callback(on_erase_stage_changed);
 
@@ -762,7 +833,81 @@ static int run_app(int argc, wchar_t **argv) {
         }
         doc.erase_step = static_cast<uint32_t>(doc.erase_state.stage_idx);
         doc.erase_count = doc.erase_state.stages.empty() ? 0u : static_cast<uint32_t>(doc.erase_state.stages.size() - 1);
+        doc.flip_horizontal = custom_ui.get_horizon_state().flip_horizontal;
+        doc.flip_vertical = custom_ui.get_horizon_state().flip_vertical;
+        doc.auto_scale_to_fit = custom_ui.get_horizon_state().auto_scale_to_fit;
         doc.is_dirty = doc.is_dirty || (doc.erase_step > 0) || !doc.erase_strokes.empty() || EraseTool::get().has_mask_edits();
+    };
+
+    auto sync_undo_redo_ui = [&]() {
+        if (active_doc_idx < 0 || active_doc_idx >= static_cast<int>(app_documents.size())) {
+            custom_ui.set_undo_redo_state(false, "", false, "");
+            return;
+        }
+        const auto &d = app_documents[active_doc_idx];
+        custom_ui.set_undo_redo_state(
+            !d.history_undo.empty(),
+            d.history_undo.empty() ? "" : d.history_undo.back().action_name,
+            !d.history_redo.empty(),
+            d.history_redo.empty() ? "" : d.history_redo.back().action_name
+        );
+    };
+
+    auto capture_doc_snapshot = [&](AppDocument &doc, const std::string &action, const std::string &coalesce_key) {
+        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size()) && &doc == &app_documents[active_doc_idx]) {
+            save_active_doc_state(active_doc_idx);
+        }
+        DocumentHistorySnapshot snap;
+        snap.action_name = action;
+        snap.coalesce_key = coalesce_key;
+        snap.file_path = doc.file_path;
+        snap.image = doc.image;
+        snap.layer_stack = doc.layer_stack;
+        // Release GPU handles inside snapshot so layers never alias live D3D11 textures updated in-place
+        for (auto &l : snap.layer_stack.layers) {
+            l.reset_gpu();
+        }
+        snap.effects = doc.effects;
+        snap.selected_effect_idx = doc.selected_effect_idx;
+        snap.erase_strokes = doc.erase_strokes;
+        snap.erase_state = doc.erase_state;
+        snap.erase_step = doc.erase_step;
+        snap.erase_count = doc.erase_count;
+        snap.depth_invert = doc.depth_invert;
+        snap.live_depth_peek = doc.live_depth_peek;
+        snap.master_bypass = doc.master_bypass;
+        snap.angle = doc.angle;
+        snap.flip_horizontal = doc.flip_horizontal;
+        snap.flip_vertical = doc.flip_vertical;
+        snap.auto_scale_to_fit = doc.auto_scale_to_fit;
+        return snap;
+    };
+
+    auto push_doc_undo = [&](AppDocument &doc, const std::string &action, const std::string &coalesce_key = {}) {
+        if (!coalesce_key.empty() && doc.active_coalesce_key == coalesce_key && !doc.history_undo.empty()) {
+            doc.history_undo.back().action_name = action;
+            doc.history_redo.clear();
+            sync_undo_redo_ui();
+            return;
+        }
+        DocumentHistorySnapshot snap = capture_doc_snapshot(doc, action, coalesce_key);
+        doc.active_coalesce_key = coalesce_key;
+        doc.history_undo.push_back(std::move(snap));
+        doc.history_redo.clear();
+        while (doc.history_undo.size() > 40) {
+            doc.history_undo.erase(doc.history_undo.begin());
+        }
+        auto total_hist_bytes = [&]() {
+            size_t total = 0;
+            for (const auto &s : doc.history_undo) {
+                for (const auto &l : s.layer_stack.layers) total += l.rgba_pixels.size();
+            }
+            return total;
+        };
+        while (doc.history_undo.size() > 1 && total_hist_bytes() > 512ULL * 1024 * 1024) {
+            doc.history_undo.erase(doc.history_undo.begin());
+        }
+        sync_undo_redo_ui();
     };
 
     auto restore_active_doc_state = [&](int idx, bool reset_viewport = false) {
@@ -866,6 +1011,65 @@ static int run_app(int argc, wchar_t **argv) {
 
         std::wstring depth_info = active_image.has_depth ? (L" [Depth Active, F=" + std::to_wstring(static_cast<int>(active_image.far_plane)) + L"]") : L"";
         update_window_title(L"ShaderLab - [" + display_image_name + L"] (" + std::to_wstring(active_image.width) + L"x" + std::to_wstring(active_image.height) + L")" + depth_info);
+        custom_ui.get_horizon_state().flip_horizontal = doc.flip_horizontal;
+        custom_ui.get_horizon_state().flip_vertical = doc.flip_vertical;
+        custom_ui.get_horizon_state().auto_scale_to_fit = doc.auto_scale_to_fit;
+        sync_undo_redo_ui();
+    };
+
+    auto apply_doc_snapshot = [&](AppDocument &doc, const DocumentHistorySnapshot &snap) {
+        const uint32_t prev_w = doc.image.width;
+        const uint32_t prev_h = doc.image.height;
+        doc.file_path = snap.file_path;
+        doc.image = snap.image;
+        doc.layer_stack = snap.layer_stack;
+        for (auto &l : doc.layer_stack.layers) {
+            l.reset_gpu();
+            l.mark_dirty();
+            l.sync_to_gpu(gfx.get_device(), gfx.get_context());
+        }
+        doc.effects = snap.effects;
+        doc.selected_effect_idx = snap.selected_effect_idx;
+        doc.erase_strokes = snap.erase_strokes;
+        doc.erase_state = snap.erase_state;
+        doc.erase_step = snap.erase_step;
+        doc.erase_count = snap.erase_count;
+        doc.depth_invert = snap.depth_invert;
+        doc.live_depth_peek = snap.live_depth_peek;
+        doc.master_bypass = snap.master_bypass;
+        doc.angle = snap.angle;
+        doc.flip_horizontal = snap.flip_horizontal;
+        doc.flip_vertical = snap.flip_vertical;
+        doc.auto_scale_to_fit = snap.auto_scale_to_fit;
+        doc.active_coalesce_key.clear();
+        doc.is_dirty = true;
+        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size()) && &doc == &app_documents[active_doc_idx]) {
+            const bool dim_changed = (prev_w != doc.image.width || prev_h != doc.image.height);
+            restore_active_doc_state(active_doc_idx, dim_changed);
+            sync_tabs_to_ui();
+        }
+    };
+
+    auto perform_doc_undo = [&]() {
+        if (active_doc_idx < 0 || active_doc_idx >= static_cast<int>(app_documents.size())) return;
+        auto &doc = app_documents[active_doc_idx];
+        if (doc.history_undo.empty()) return;
+        DocumentHistorySnapshot target = std::move(doc.history_undo.back());
+        doc.history_undo.pop_back();
+        DocumentHistorySnapshot redo_snap = capture_doc_snapshot(doc, target.action_name, "");
+        doc.history_redo.push_back(std::move(redo_snap));
+        apply_doc_snapshot(doc, target);
+    };
+
+    auto perform_doc_redo = [&]() {
+        if (active_doc_idx < 0 || active_doc_idx >= static_cast<int>(app_documents.size())) return;
+        auto &doc = app_documents[active_doc_idx];
+        if (doc.history_redo.empty()) return;
+        DocumentHistorySnapshot target = std::move(doc.history_redo.back());
+        doc.history_redo.pop_back();
+        DocumentHistorySnapshot undo_snap = capture_doc_snapshot(doc, target.action_name, "");
+        doc.history_undo.push_back(std::move(undo_snap));
+        apply_doc_snapshot(doc, target);
     };
 
     auto add_or_open_document = [&](const std::wstring &path, LoadedImage &&loaded, bool is_project = false, uint32_t preallocated_id = 0, const std::wstring &source_path = L"") {
@@ -1313,6 +1517,19 @@ static int run_app(int argc, wchar_t **argv) {
         }
     };
 
+    custom_ui.on_before_edit = [&](const std::string &action, const std::string &coalesce_key) {
+        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+            push_doc_undo(app_documents[active_doc_idx], action, coalesce_key);
+        }
+    };
+    custom_ui.on_end_edit_gesture = [&]() {
+        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+            app_documents[active_doc_idx].active_coalesce_key.clear();
+        }
+    };
+    custom_ui.on_undo = [&]() { perform_doc_undo(); };
+    custom_ui.on_redo = [&]() { perform_doc_redo(); };
+
     custom_ui.render_exit_modal_fn = [&]() {
         if (!custom_ui.is_unsaved_exit_modal_open()) return;
         gui::ExitModalDecision dec = gui::render_unsaved_exit_modal(
@@ -1355,6 +1572,7 @@ static int run_app(int argc, wchar_t **argv) {
                 gfx.get_hwnd(),
                 L"Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.tga)\0*.png;*.jpg;*.jpeg;*.bmp;*.tga\0All Files (*.*)\0*.*\0",
                 img_p)) {
+            push_doc_undo(app_documents[active_doc_idx], "Import Image Layer");
             std::wstring err;
             if (app_documents[active_doc_idx].layer_stack.import_image_layer(img_p, gfx.get_device(), &err) >= 0) {
                 app_documents[active_doc_idx].is_dirty = true;
@@ -1366,8 +1584,19 @@ static int run_app(int argc, wchar_t **argv) {
     };
 
     custom_ui.render_layers_panel_fn = [&]() {
-        if (active_doc_idx < 0 || active_doc_idx >= static_cast<int>(app_documents.size())) {
-            ImGui::TextDisabled("Open an image to view and edit layers.");
+        const bool has_doc = (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size()));
+        static LayerStack s_empty_stack;
+        if (!has_doc) {
+            ImGui::BeginDisabled(true);
+            gui::render_layers_panel(
+                custom_ui,
+                s_empty_stack,
+                layer_compositor,
+                gfx.get_device(),
+                gfx.get_context(),
+                &layer_panel_cb
+            );
+            ImGui::EndDisabled();
             return;
         }
         gui::render_layers_panel(
@@ -1444,16 +1673,8 @@ static int run_app(int argc, wchar_t **argv) {
         }
     };
 
-    custom_ui.on_push_layer_pixel_undo = [&](const std::vector<uint8_t> &before_rgba) {
-        if (active_doc_idx < 0 || active_doc_idx >= static_cast<int>(app_documents.size())) return;
-        auto &doc = app_documents[active_doc_idx];
-        auto *al = doc.layer_stack.active_layer();
-        if (!al || before_rgba.empty()) return;
-        if (doc.layer_undo_stack.size() >= 25) {
-            doc.layer_undo_stack.erase(doc.layer_undo_stack.begin());
-        }
-        doc.layer_undo_stack.push_back({ al->id, al->width, al->height, before_rgba });
-        doc.layer_redo_stack.clear();
+    custom_ui.on_push_layer_pixel_undo = [&](const std::vector<uint8_t> &) {
+        // Pre-stroke snapshot already captured via notify_before_edit("Raster Erase") before pixel mutation
     };
 
     custom_ui.on_text_canvas_click = [&](float doc_x, float doc_y) {
@@ -1508,6 +1729,55 @@ static int run_app(int argc, wchar_t **argv) {
     auto last_time = std::chrono::steady_clock::now();
 
     while (running) {
+        {
+            std::vector<ShaderLabEffect> batch;
+            {
+                std::lock_guard<std::mutex> lk(async_shader_scan.mtx);
+                if (!async_shader_scan.pending.empty()) {
+                    batch.swap(async_shader_scan.pending);
+                }
+            }
+            custom_ui.set_shader_scan_status(async_shader_scan.active.load(), async_shader_scan.done.load(), async_shader_scan.total.load());
+
+
+            if (!batch.empty()) {
+                auto merge_into = [&](std::vector<ShaderLabEffect> &list) {
+                    for (const auto &new_fx : batch) {
+                        std::string new_fname = fs::path(new_fx.file_path).filename().string();
+                        bool replaced = false;
+                        for (auto &ex : list) {
+                            std::string ex_fname = fs::path(ex.file_path).filename().string();
+                            if ((!ex.file_path.empty() && _stricmp(ex.file_path.c_str(), new_fx.file_path.c_str()) == 0) ||
+                                (!new_fname.empty() && _stricmp(ex_fname.c_str(), new_fname.c_str()) == 0 && !pipeline.has_runtime(ex.file_path))) {
+                                bool was_en = ex.enabled;
+                                ex = new_fx;
+                                ex.enabled = was_en;
+                                replaced = true;
+                                break;
+                            }
+                        }
+                        if (!replaced) list.push_back(new_fx);
+                    }
+                };
+                merge_into(default_effects);
+                std::vector<ShaderLabEffect> cur = custom_ui.get_effects();
+                merge_into(cur);
+                custom_ui.set_effects(cur);
+                if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    merge_into(app_documents[active_doc_idx].effects);
+                }
+                const uint32_t pre_w = active_image.width > 0 ? active_image.width : 1280u;
+                const uint32_t pre_h = active_image.height > 0 ? active_image.height : 720u;
+                for (const auto &new_fx : batch) {
+                    if (!new_fx.file_path.empty() && new_fx.file_path.rfind("builtin", 0) != 0) {
+                        pipeline.enqueue_precompile(fs::path(new_fx.file_path), pre_w, pre_h, false);
+                    }
+                }
+            }
+            if (async_shader_scan.finished_event.exchange(false)) {
+                shaderlab::ReShadeAddonHost::get().dispatch_reloaded_effects();
+            }
+        }
         if (control_block) {
             if (control_block->export_state == ExportState::Idle && control_block->view_transform_version != last_synced_xform_ver) {
                 last_synced_xform_ver = control_block->view_transform_version;
@@ -2571,6 +2841,9 @@ static int run_app(int argc, wchar_t **argv) {
                 const uint32_t target_w = active_image.width > 0 ? active_image.width : 1280u;
                 const uint32_t target_h = active_image.height > 0 ? active_image.height : 720u;
                 if (pipeline.load_and_compile_shader(gfx.get_device(), add_shader_p, target_w, target_h, new_fx, compile_err)) {
+                    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                        push_doc_undo(app_documents[active_doc_idx], "Add " + new_fx.name);
+                    }
                     auto fx_list = custom_ui.get_effects();
                     fx_list.push_back(std::move(new_fx));
                     custom_ui.set_effects(fx_list);
@@ -2616,8 +2889,55 @@ static int run_app(int argc, wchar_t **argv) {
                     if (control_block) s_last_export_img_as = control_block->request_export_image_as;
                     do_export_image(active_doc_idx, true, req_path);
                 }
+                shaderlab::ReShadeAddonHost::get().set_viewport_size(gfx.get_render_width(), gfx.get_render_height());
+                CustomUI::NewBlankImageRequest blank_req;
+                if (custom_ui.pop_new_blank_image_request(blank_req)) {
+                    const uint32_t bw = (std::max)(16u, blank_req.width);
+                    const uint32_t bh = (std::max)(16u, blank_req.height);
+                    const uint8_t r8 = static_cast<uint8_t>(std::clamp(blank_req.bg_rgba[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+                    const uint8_t g8 = static_cast<uint8_t>(std::clamp(blank_req.bg_rgba[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+                    const uint8_t b8 = static_cast<uint8_t>(std::clamp(blank_req.bg_rgba[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+                    const uint8_t a8 = static_cast<uint8_t>(std::clamp(blank_req.bg_rgba[3], 0.0f, 1.0f) * 255.0f + 0.5f);
+                    std::vector<uint8_t> pixels(static_cast<size_t>(bw) * bh * 4u);
+                    for (size_t px = 0; px < static_cast<size_t>(bw) * bh; ++px) {
+                        pixels[px * 4u + 0] = r8;
+                        pixels[px * 4u + 1] = g8;
+                        pixels[px * 4u + 2] = b8;
+                        pixels[px * 4u + 3] = a8;
+                    }
+                    D3D11_TEXTURE2D_DESC td{};
+                    td.Width = bw;
+                    td.Height = bh;
+                    td.MipLevels = 1;
+                    td.ArraySize = 1;
+                    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    td.SampleDesc.Count = 1;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    D3D11_SUBRESOURCE_DATA init{};
+                    init.pSysMem = pixels.data();
+                    init.SysMemPitch = bw * 4u;
+                    LoadedImage blank_img;
+                    blank_img.width = bw;
+                    blank_img.height = bh;
+                    if (SUCCEEDED(gfx.get_device()->CreateTexture2D(&td, &init, &blank_img.texture)) && blank_img.texture) {
+                        gfx.get_device()->CreateShaderResourceView(blank_img.texture.Get(), nullptr, &blank_img.srv);
+                        add_or_open_document(L"", std::move(blank_img), false, 0, L"");
+                        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                            if (!blank_req.name.empty()) {
+                                app_documents[active_doc_idx].display_name = utf8_to_wide(blank_req.name);
+                            }
+                            app_documents[active_doc_idx].is_dirty = true;
+                            sync_tabs_to_ui();
+                        }
+                    }
+                }
                 if (custom_ui.pop_open_prefs_request()) {
-                    custom_ui.select_right_panel_tab(5);
+                    custom_ui.open_prefs_modal();
+                }
+                if (custom_ui.pop_reload_shaders_request()) {
+                    pipeline.clear_external_runtimes();
+                    async_shader_scan.start();
                 }
                 if (custom_ui.pop_save_and_exit_request()) {
                     bool all_saved = true;
@@ -2774,54 +3094,11 @@ static int run_app(int argc, wchar_t **argv) {
                     }
                 }
 
-                if (req_layer_undo) {
-                    req_layer_undo = false;
-                    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
-                        auto &doc = app_documents[active_doc_idx];
-                        if (!doc.layer_undo_stack.empty()) {
-                            auto snap = std::move(doc.layer_undo_stack.back());
-                            doc.layer_undo_stack.pop_back();
-                            for (auto &layer : doc.layer_stack.layers) {
-                                if (layer.id == snap.layer_id && layer.width == snap.width && layer.height == snap.height) {
-                                    doc.layer_redo_stack.push_back({ layer.id, layer.width, layer.height, layer.rgba_pixels });
-                                    layer.rgba_pixels = std::move(snap.rgba);
-                                    layer.mark_dirty();
-                                    layer.sync_to_gpu(gfx.get_device(), gfx.get_context());
-                                    doc.is_dirty = true;
-                                    sync_tabs_to_ui();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (req_layer_redo) {
-                    req_layer_redo = false;
-                    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
-                        auto &doc = app_documents[active_doc_idx];
-                        if (!doc.layer_redo_stack.empty()) {
-                            auto snap = std::move(doc.layer_redo_stack.back());
-                            doc.layer_redo_stack.pop_back();
-                            for (auto &layer : doc.layer_stack.layers) {
-                                if (layer.id == snap.layer_id && layer.width == snap.width && layer.height == snap.height) {
-                                    doc.layer_undo_stack.push_back({ layer.id, layer.width, layer.height, layer.rgba_pixels });
-                                    layer.rgba_pixels = std::move(snap.rgba);
-                                    layer.mark_dirty();
-                                    layer.sync_to_gpu(gfx.get_device(), gfx.get_context());
-                                    doc.is_dirty = true;
-                                    sync_tabs_to_ui();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
                 int cx = 0, cy = 0, cw = 0, ch = 0;
                 if (custom_ui.pop_crop_request(cx, cy, cw, ch) && cw > 0 && ch > 0 &&
                     active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
                     auto &doc = app_documents[active_doc_idx];
+                    push_doc_undo(doc, "Crop Document");
                     const uint32_t old_w = active_image.width;
                     const uint32_t old_h = active_image.height;
                     doc.layer_stack.crop_all_layers(
@@ -2914,6 +3191,7 @@ static int run_app(int argc, wchar_t **argv) {
                         LoadedImage up_loaded;
                         if (ImageLoader::load_from_file(gfx.get_device(), up_img_path.c_str(), up_loaded)) {
                             auto &doc = app_documents[active_doc_idx];
+                            push_doc_undo(doc, "AI Upscale");
                             active_image = up_loaded;
                             doc.image = active_image;
                             doc.file_path = up_img_path.wstring();
@@ -2947,6 +3225,7 @@ static int run_app(int argc, wchar_t **argv) {
                     const uint32_t doc_w = doc.layer_stack.doc_width > 0 ? doc.layer_stack.doc_width : active_image.width;
                     const uint32_t doc_h = doc.layer_stack.doc_height > 0 ? doc.layer_stack.doc_height : active_image.height;
                     if (doc_w > 0 && doc_h > 0) {
+                        push_doc_undo(doc, "Add Text Layer");
                         int new_idx = doc.layer_stack.add_empty_layer("Text Layer", gfx.get_device());
                         if (new_idx >= 0) {
                             auto &layer = doc.layer_stack.layers[new_idx];
@@ -2970,6 +3249,7 @@ static int run_app(int argc, wchar_t **argv) {
                     active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
                     auto &doc = app_documents[active_doc_idx];
                     if (auto *al = doc.layer_stack.active_layer(); al && al->is_text_layer) {
+                        push_doc_undo(doc, "Edit Text Layer", "text_layer_" + std::to_string(al->id));
                         const uint32_t doc_w = doc.layer_stack.doc_width > 0 ? doc.layer_stack.doc_width : active_image.width;
                         const uint32_t doc_h = doc.layer_stack.doc_height > 0 ? doc.layer_stack.doc_height : active_image.height;
                         text_engine.apply_settings_to_layer(*al);
@@ -3122,6 +3402,7 @@ static int run_app(int argc, wchar_t **argv) {
                     bool is_active_doc = (target_doc_idx == active_doc_idx);
                     LoadedImage stage_img;
                     if (ImageLoader::load_from_file(gfx.get_device(), ev.img_path.c_str(), stage_img) && stage_img.srv) {
+                        push_doc_undo(tdoc, "AI Object Erase");
                         if (!stage_img.has_depth && tdoc.image.has_depth && tdoc.image.depth_srv) {
                             stage_img.has_depth = tdoc.image.has_depth;
                             stage_img.depth_srv = tdoc.image.depth_srv;
@@ -3484,12 +3765,14 @@ static int run_app(int argc, wchar_t **argv) {
         }
     }
 
+    async_shader_scan.stop();
     EraseTool::get().set_stage_callback(nullptr);
     EraseTool::get().stop_worker();
     UpscaleManager::get().shutdown();
     shaderlab::TextToolEngine::get().shutdown();
     layer_compositor.shutdown();
     pipeline.shutdown();
+    shaderlab::ReShadeAddonHost::get().shutdown();
     custom_ui.shutdown();
     std::wcout << L"[Host] Shutting down host application.\n";
     control_block->host_flags = 0;

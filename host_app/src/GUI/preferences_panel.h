@@ -20,6 +20,7 @@ struct AppPreferences {
     float col_button[4]    = { 0.251f, 0.251f, 0.251f, 1.0f };
     float col_text[4]      = { 0.922f, 0.922f, 0.922f, 1.0f };
     float col_border[4]    = { 0.267f, 0.267f, 0.267f, 1.0f };
+    float col_tab_line[4]  = { 0.267f, 0.267f, 0.267f, 1.0f };
 
     float ui_rounding = 3.0f;
     float ui_border_size = 1.0f;

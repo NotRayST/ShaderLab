@@ -12,22 +12,31 @@ void draw_tool_icon(ImDrawList *draw, ToolIconType icon, ImVec2 center, ImU32 co
 
     switch (icon) {
     case ToolIconType::Move: {
-        draw->AddLine(ImVec2(cx - 6.5f, cy), ImVec2(cx + 6.5f, cy), col, kStroke);
-        draw->AddLine(ImVec2(cx, cy - 6.5f), ImVec2(cx, cy + 6.5f), col, kStroke);
-        draw->AddTriangleFilled(ImVec2(cx, cy - 8.5f), ImVec2(cx - 2.6f, cy - 5.0f), ImVec2(cx + 2.6f, cy - 5.0f), col);
-        draw->AddTriangleFilled(ImVec2(cx, cy + 8.5f), ImVec2(cx - 2.6f, cy + 5.0f), ImVec2(cx + 2.6f, cy + 5.0f), col);
-        draw->AddTriangleFilled(ImVec2(cx - 8.5f, cy), ImVec2(cx - 5.0f, cy - 2.6f), ImVec2(cx - 5.0f, cy + 2.6f), col);
-        draw->AddTriangleFilled(ImVec2(cx + 8.5f, cy), ImVec2(cx + 5.0f, cy - 2.6f), ImVec2(cx + 5.0f, cy + 2.6f), col);
+        // Uniform 4-way arrow with crisp V-chevrons (Move Tool V)
+        draw->AddLine(ImVec2(cx - 7.0f, cy), ImVec2(cx + 7.0f, cy), col, kStroke);
+        draw->AddLine(ImVec2(cx, cy - 7.0f), ImVec2(cx, cy + 7.0f), col, kStroke);
+        const ImVec2 top_chev[] = { ImVec2(cx - 2.5f, cy - 4.5f), ImVec2(cx, cy - 7.0f), ImVec2(cx + 2.5f, cy - 4.5f) };
+        const ImVec2 bot_chev[] = { ImVec2(cx - 2.5f, cy + 4.5f), ImVec2(cx, cy + 7.0f), ImVec2(cx + 2.5f, cy + 4.5f) };
+        const ImVec2 lft_chev[] = { ImVec2(cx - 4.5f, cy - 2.5f), ImVec2(cx - 7.0f, cy), ImVec2(cx - 4.5f, cy + 2.5f) };
+        const ImVec2 rgt_chev[] = { ImVec2(cx + 4.5f, cy - 2.5f), ImVec2(cx + 7.0f, cy), ImVec2(cx + 4.5f, cy + 2.5f) };
+        draw->AddPolyline(top_chev, 3, col, ImDrawFlags_None, kStroke);
+        draw->AddPolyline(bot_chev, 3, col, ImDrawFlags_None, kStroke);
+        draw->AddPolyline(lft_chev, 3, col, ImDrawFlags_None, kStroke);
+        draw->AddPolyline(rgt_chev, 3, col, ImDrawFlags_None, kStroke);
         break;
     }
     case ToolIconType::Hand: {
-        // Palm base + 4 vertical fingers + angled thumb
-        draw->AddRect(ImVec2(cx - 4.0f, cy - 0.5f), ImVec2(cx + 4.5f, cy + 7.0f), col, 2.5f, 0, kStroke);
-        draw->AddLine(ImVec2(cx - 3.5f, cy), ImVec2(cx - 3.5f, cy - 5.5f), col, kStroke);
-        draw->AddLine(ImVec2(cx - 1.0f, cy - 0.5f), ImVec2(cx - 1.0f, cy - 7.5f), col, kStroke);
-        draw->AddLine(ImVec2(cx + 1.5f, cy - 0.5f), ImVec2(cx + 1.5f, cy - 7.0f), col, kStroke);
-        draw->AddLine(ImVec2(cx + 4.0f, cy), ImVec2(cx + 4.0f, cy - 4.5f), col, kStroke);
-        draw->AddLine(ImVec2(cx - 4.0f, cy + 3.5f), ImVec2(cx - 7.5f, cy + 0.5f), col, kStroke);
+        // Crisp cursor / pointer arrow (Hand / Pan Tool H)
+        const ImVec2 arrow_pts[] = {
+            ImVec2(cx - 4.5f, cy - 7.5f),
+            ImVec2(cx - 4.5f, cy + 5.5f),
+            ImVec2(cx - 1.2f, cy + 2.4f),
+            ImVec2(cx + 1.4f, cy + 7.5f),
+            ImVec2(cx + 3.2f, cy + 6.6f),
+            ImVec2(cx + 0.6f, cy + 1.6f),
+            ImVec2(cx + 4.8f, cy + 1.6f),
+        };
+        draw->AddConvexPolyFilled(arrow_pts, 7, col);
         break;
     }
     case ToolIconType::Rotate: {
@@ -144,8 +153,8 @@ void render_tool_button(GuiManager &gui,
     constexpr ImVec2 kBtnSize(28.0f, 27.0f);
 
     if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.45f, 0.72f, 0.90f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.52f, 0.80f, 1.00f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.18f, 0.20f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.27f, 0.27f, 0.30f, 0.85f));
@@ -195,16 +204,16 @@ void render_tool_strip(GuiManager &gui, float top_offset, float height) {
         constexpr ImU32 kRedBar = IM_COL32(235, 95, 95, 255);
 
         render_tool_button(
-            gui, "tool_V", "##tool_v", "Move Tool (V)",
-            "Move Tool (V)\nMove active layer inside its document frame\nHold Shift: constrain axis | Arrows: nudge",
-            ToolIconType::Move, gui.m_active_tool == ActiveTool::Move, kCyanBar,
-            [&]() { gui.set_active_tool(ActiveTool::Move); });
-
-        render_tool_button(
             gui, "tool_H", "##tool_h", "Hand Tool (H)",
             "Hand Tool (H)\nDrag canvas to pan viewport, mouse wheel to zoom",
             ToolIconType::Hand, gui.m_active_tool == ActiveTool::Hand, kBlueBar,
             [&]() { gui.set_active_tool(ActiveTool::Hand); });
+
+        render_tool_button(
+            gui, "tool_V", "##tool_v", "Move Tool (V)",
+            "Move Tool (V)\nMove active layer inside its document frame\nHold Shift: constrain axis | Arrows: nudge",
+            ToolIconType::Move, gui.m_active_tool == ActiveTool::Move, kCyanBar,
+            [&]() { gui.set_active_tool(ActiveTool::Move); });
 
         render_tool_button(
             gui, "tool_R", "##tool_r", "Rotate & Horizon Align (R)",

@@ -5,11 +5,204 @@
 #include "../depth_manager.h"
 #include "../upscale_manager.h"
 #include "../text_tool.h"
+#include "../reshade_addon_host.h"
 #include <imgui.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace gui {
+namespace {
+
+std::string to_lower_str(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+void draw_reset_vector_icon(ImDrawList *dl, ImVec2 rmin, ImVec2 rmax, bool enabled, bool hovered) {
+    const float cx = (rmin.x + rmax.x) * 0.5f;
+    const float cy = (rmin.y + rmax.y) * 0.5f;
+    const float r = (std::min)(rmax.x - rmin.x, rmax.y - rmin.y) * 0.30f;
+    const ImU32 col = !enabled
+        ? IM_COL32(90, 94, 102, 110)
+        : (hovered ? IM_COL32(125, 195, 255, 255) : IM_COL32(190, 198, 210, 220));
+
+    constexpr float kPi = 3.14159265f;
+    const float a0 = -0.35f * kPi;
+    const float a1 = 1.25f * kPi;
+    dl->PathClear();
+    dl->PathArcTo(ImVec2(cx, cy), r, a0, a1, 14);
+    dl->PathStroke(col, ImDrawFlags_None, 1.5f);
+
+    const ImVec2 tip(cx + std::cos(a0) * r, cy + std::sin(a0) * r);
+    dl->AddLine(tip, ImVec2(tip.x - 3.6f, tip.y - 1.2f), col, 1.5f);
+    dl->AddLine(tip, ImVec2(tip.x + 0.6f, tip.y - 3.8f), col, 1.5f);
+}
+
+bool draw_uniform_control(GuiManager &gui, const ShaderLabEffect &fx, int fx_idx, ShaderLabUniform &u, size_t u_idx) {
+    const std::string ckey = "param_" + std::to_string(fx_idx) + "_" + u.name;
+    const std::string action = "Adjust " + (u.label.empty() ? u.name : u.label);
+    bool changed = false;
+
+    auto commit_before_after = [&](auto apply_old, auto apply_new) {
+        apply_old();
+        gui.notify_before_edit(action, ckey);
+        apply_new();
+        changed = true;
+    };
+
+    ImGui::SetNextItemWidth(-1.0f);
+    switch (u.type) {
+    case ShaderLabUniform::Type::Bool: {
+        bool prev = u.bool_val;
+        if (ImGui::Checkbox("##v", &u.bool_val)) {
+            bool nxt = u.bool_val;
+            commit_before_after([&]() { u.bool_val = prev; }, [&]() { u.bool_val = nxt; });
+        }
+        break;
+    }
+    case ShaderLabUniform::Type::Enum: {
+        if (u.enum_items.empty()) {
+            int prev = u.enum_selected;
+            if (ImGui::InputInt("##v", &u.enum_selected)) {
+                int nxt = u.enum_selected;
+                commit_before_after([&]() { u.enum_selected = prev; }, [&]() { u.enum_selected = nxt; });
+            }
+        } else if (u.ui_type == "radio" && u.enum_items.size() <= 4) {
+            int prev = u.enum_selected;
+            for (int e = 0; e < static_cast<int>(u.enum_items.size()); ++e) {
+                if (e > 0) ImGui::SameLine(0.0f, 6.0f);
+                ImGui::PushID(e);
+                if (ImGui::RadioButton(u.enum_items[e].c_str(), &u.enum_selected, e)) {
+                    int nxt = u.enum_selected;
+                    commit_before_after([&]() { u.enum_selected = prev; }, [&]() { u.enum_selected = nxt; });
+                }
+                ImGui::PopID();
+            }
+        } else {
+            int prev = u.enum_selected;
+            std::vector<const char *> ptrs;
+            ptrs.reserve(u.enum_items.size());
+            for (const auto &it : u.enum_items) ptrs.push_back(it.c_str());
+            if (ImGui::Combo("##v", &u.enum_selected, ptrs.data(), static_cast<int>(ptrs.size()))) {
+                int nxt = u.enum_selected;
+                commit_before_after([&]() { u.enum_selected = prev; }, [&]() { u.enum_selected = nxt; });
+            }
+        }
+        break;
+    }
+    case ShaderLabUniform::Type::Int: {
+        int imin = static_cast<int>(std::llround(u.min_val));
+        int imax = static_cast<int>(std::llround(u.max_val));
+        if (imax <= imin) { imin = -1000; imax = 1000; }
+        if (u.vec_dim >= 2 && u.vec_dim <= 4) {
+            int prev_v[4] = {};
+            int cur_v[4] = {};
+            for (int c = 0; c < u.vec_dim; ++c) {
+                prev_v[c] = cur_v[c] = static_cast<int>(std::llround(u.color_val[c]));
+            }
+            bool ed = false;
+            if (u.vec_dim == 2) ed = ImGui::DragInt2("##v", cur_v, std::max(1.0f, u.step), imin, imax);
+            else if (u.vec_dim == 3) ed = ImGui::DragInt3("##v", cur_v, std::max(1.0f, u.step), imin, imax);
+            else ed = ImGui::DragInt4("##v", cur_v, std::max(1.0f, u.step), imin, imax);
+            if (ed) {
+                commit_before_after(
+                    [&]() {
+                        u.int_val = prev_v[0];
+                        for (int c = 0; c < u.vec_dim; ++c) u.color_val[c] = static_cast<float>(prev_v[c]);
+                    },
+                    [&]() {
+                        u.int_val = cur_v[0];
+                        for (int c = 0; c < u.vec_dim; ++c) u.color_val[c] = static_cast<float>(cur_v[c]);
+                    }
+                );
+            }
+        } else {
+            int prev = u.int_val;
+            bool ed = false;
+            if (u.ui_type == "input") {
+                ed = ImGui::InputInt("##v", &u.int_val, static_cast<int>(std::max(1.0f, u.step)));
+            } else if (u.ui_type == "drag") {
+                ed = ImGui::DragInt("##v", &u.int_val, std::max(1.0f, u.step), imin, imax);
+            } else {
+                ed = ImGui::SliderInt("##v", &u.int_val, imin, imax);
+            }
+            if (ed) {
+                int nxt = u.int_val;
+                commit_before_after([&]() { u.int_val = prev; }, [&]() { u.int_val = nxt; });
+            }
+        }
+        break;
+    }
+    case ShaderLabUniform::Type::Float: {
+        float prev = u.float_val;
+        float lo = u.min_val;
+        float hi = (u.max_val > u.min_val) ? u.max_val : (u.min_val + 1.0f);
+        float spd = (u.step > 0.0001f) ? u.step : std::max(0.001f, (hi - lo) * 0.005f);
+        bool ed = false;
+        if (u.ui_type == "input") {
+            ed = ImGui::InputFloat("##v", &u.float_val, spd, spd * 10.0f, "%.3f");
+        } else if (u.ui_type == "drag") {
+            ed = ImGui::DragFloat("##v", &u.float_val, spd, lo, hi, "%.3f");
+        } else {
+            ed = ImGui::SliderFloat("##v", &u.float_val, lo, hi, "%.3f");
+        }
+        if (ed) {
+            float nxt = u.float_val;
+            commit_before_after([&]() { u.float_val = prev; }, [&]() { u.float_val = nxt; });
+        }
+        break;
+    }
+    case ShaderLabUniform::Type::Color3:
+    case ShaderLabUniform::Type::Color4: {
+        int dim = (u.type == ShaderLabUniform::Type::Color4) ? 4 : std::clamp(u.vec_dim >= 2 ? u.vec_dim : 3, 2, 4);
+        float prev[4] = { u.color_val[0], u.color_val[1], u.color_val[2], u.color_val[3] };
+        bool is_color_ui = (u.ui_type == "color") || (u.ui_type.empty() && u.vec_dim < 2 && dim >= 3);
+        float lo = u.min_val;
+        float hi = (u.max_val > u.min_val) ? u.max_val : (u.min_val + 1.0f);
+        float spd = (u.step > 0.0001f) ? u.step : std::max(0.001f, (hi - lo) * 0.005f);
+        bool ed = false;
+        if (is_color_ui && dim == 3) {
+            ed = ImGui::ColorEdit3("##v", u.color_val);
+        } else if (is_color_ui && dim == 4) {
+            ed = ImGui::ColorEdit4("##v", u.color_val, ImGuiColorEditFlags_AlphaBar);
+        } else if (u.ui_type == "slider") {
+            if (dim == 2) ed = ImGui::SliderFloat2("##v", u.color_val, lo, hi, "%.2f");
+            else if (dim == 3) ed = ImGui::SliderFloat3("##v", u.color_val, lo, hi, "%.2f");
+            else ed = ImGui::SliderFloat4("##v", u.color_val, lo, hi, "%.2f");
+        } else if (u.ui_type == "input") {
+            if (dim == 2) ed = ImGui::InputFloat2("##v", u.color_val, "%.3f");
+            else if (dim == 3) ed = ImGui::InputFloat3("##v", u.color_val, "%.3f");
+            else ed = ImGui::InputFloat4("##v", u.color_val, "%.3f");
+        } else {
+            if (dim == 2) ed = ImGui::DragFloat2("##v", u.color_val, spd, lo, hi, "%.3f");
+            else if (dim == 3) ed = ImGui::DragFloat3("##v", u.color_val, spd, lo, hi, "%.3f");
+            else ed = ImGui::DragFloat4("##v", u.color_val, spd, lo, hi, "%.3f");
+        }
+        if (ed) {
+            float nxt[4] = { u.color_val[0], u.color_val[1], u.color_val[2], u.color_val[3] };
+            commit_before_after(
+                [&]() { for (int c = 0; c < 4; ++c) u.color_val[c] = prev[c]; },
+                [&]() { for (int c = 0; c < 4; ++c) u.color_val[c] = nxt[c]; }
+            );
+        }
+        break;
+    }
+    }
+
+    (void)fx;
+    (void)u_idx;
+    if (changed) gui.mark_active_document_dirty();
+    return changed;
+}
+
+} // namespace
 
 void render_right_panel(GuiManager &gui, float right_offset, float top_offset, float panel_width, float panel_height) {
     ImGui::SetNextWindowPos(ImVec2(right_offset, top_offset));
@@ -32,195 +225,308 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
     ImGui::BeginChild("##TopContextSection", ImVec2(-1.0f, top_h), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-    float avail_width = ImGui::GetContentRegionAvail().x;
-    float item_spacing_x = ImGui::GetStyle().ItemSpacing.x;
-    float tab_w = (std::max)(40.0f, (avail_width - 2.0f * item_spacing_x) / 3.0f);
-    float tab_h = 22.0f;
+    const bool is_hand = (gui.m_active_tool == ActiveTool::Hand);
+    const bool show_shaders = gui.m_inspector_force_shaders || (is_hand && !gui.m_inspector_force_tool);
+    const char *tool_tab_label = "Tool";
+    switch (gui.m_active_tool) {
+    case ActiveTool::Move:        tool_tab_label = "Move"; break;
+    case ActiveTool::Rotate:      tool_tab_label = "Rotate"; break;
+    case ActiveTool::Crop:        tool_tab_label = "Crop"; break;
+    case ActiveTool::RasterErase: tool_tab_label = "Eraser"; break;
+    case ActiveTool::AiInpaint:   tool_tab_label = "Inpaint"; break;
+    case ActiveTool::Text:        tool_tab_label = "Text"; break;
+    case ActiveTool::Upscale:     tool_tab_label = "Upscale"; break;
+    case ActiveTool::Depth:       tool_tab_label = "Depth"; break;
+    case ActiveTool::Split:       tool_tab_label = "Split"; break;
+    default:                      tool_tab_label = "View"; break;
+    }
 
-    auto render_segment_tab = [&](const char *label, int tab_idx, const char *dom_id, const char *alt_dom_id = nullptr) {
-        bool is_active = (gui.m_right_panel_tab == tab_idx);
-        if (is_active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.23f, 0.40f, 0.65f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.48f, 0.75f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+    // Header bar with clean Shader | Tool mode tabs
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("INSPECTOR");
+
+    const float shader_tab_w = 58.0f;
+    const float tool_tab_w = (std::max)(54.0f, ImGui::CalcTextSize(tool_tab_label).x + 16.0f);
+    const float tabs_total_w = shader_tab_w + tool_tab_w + 4.0f;
+    const float tabs_start_x = (std::max)(ImGui::GetCursorPosX() + 72.0f, ImGui::GetWindowContentRegionMax().x - tabs_total_w);
+    ImGui::SameLine(tabs_start_x);
+
+    auto draw_mode_tab = [&](const char *lbl, const char *dom_id, bool active, auto on_click) {
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.15f, 0.17f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.22f, 0.25f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.70f, 0.70f, 0.72f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.19f, 0.22f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.26f, 0.30f, 1.0f));
         }
-
-        std::string btn_id = std::string(label) + "##seg_tab";
-        if (ImGui::Button(btn_id.c_str(), ImVec2(tab_w, tab_h))) {
-            gui.select_right_panel_tab(tab_idx);
+        if (ImGui::SmallButton(lbl)) {
+            on_click();
         }
-        gui.register_dom_last_item(dom_id, label, "tab", is_active);
-        if (alt_dom_id) {
-            gui.register_dom_last_item(alt_dom_id, label, "tab", is_active);
-        }
-
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleColor(2);
+        gui.register_dom_last_item(dom_id, lbl, "tab", active);
     };
-
-    render_segment_tab("Shaders", 0, "tab_shaders");
-    ImGui::SameLine();
-    render_segment_tab("3D Depth", 1, "tab_depth", "accordion_depth");
-    ImGui::SameLine();
-    render_segment_tab("AI Inpaint", 2, "tab_ai_inpaint", "tab_erase");
-
-    render_segment_tab("Upscale", 3, "tab_upscale");
-    ImGui::SameLine();
-    render_segment_tab("Text", 4, "tab_text");
-    ImGui::SameLine();
-    render_segment_tab("Prefs", 5, "tab_prefs");
-
-    ImGui::Spacing();
+    draw_mode_tab("Shader##insp_tab_shader", "tab_shaders", show_shaders, [&]() {
+        gui.m_inspector_force_shaders = true;
+        gui.m_inspector_force_tool = false;
+    });
+    ImGui::SameLine(0.0f, 4.0f);
+    std::string tool_btn_id = std::string(tool_tab_label) + "##insp_tab_tool";
+    draw_mode_tab(tool_btn_id.c_str(), "tab_tool", !show_shaders, [&]() {
+        gui.m_inspector_force_shaders = false;
+        gui.m_inspector_force_tool = true;
+    });
     ImGui::Separator();
-    ImGui::Spacing();
 
-    if (gui.m_right_panel_tab == 5) {
-        if (gui.render_prefs_tab_fn) {
-            gui.render_prefs_tab_fn();
-        } else {
-            ImGui::TextDisabled("Preferences unavailable.");
-        }
-    } else {
-        // Scrollable properties region leaving room for pinned bottom button
-        float bottom_btn_h = 24.0f;
-        float spacing_y = ImGui::GetStyle().ItemSpacing.y;
+    {
+        const bool has_bottom_btn = show_shaders ||
+            gui.m_active_tool == ActiveTool::Depth ||
+            gui.m_active_tool == ActiveTool::AiInpaint ||
+            gui.m_active_tool == ActiveTool::Upscale ||
+            gui.m_active_tool == ActiveTool::Text;
+        float bottom_btn_h = has_bottom_btn ? 24.0f : 0.0f;
+        float spacing_y = has_bottom_btn ? ImGui::GetStyle().ItemSpacing.y : 0.0f;
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.12f, 0.12f, 0.13f, 0.6f));
-        ImGui::BeginChild("##PropertiesScrollArea", ImVec2(-1.0f, -(bottom_btn_h + spacing_y)), true);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_ChildBg));
+        ImGui::BeginChild("##PropertiesScrollArea", ImVec2(-1.0f, has_bottom_btn ? -(bottom_btn_h + spacing_y) : -1.0f), ImGuiChildFlags_AlwaysUseWindowPadding);
 
-        if (gui.m_right_panel_tab == 0) {
-        // --- TAB 0: SHADERS / EFFECT UNIFORMS ---
+        if (show_shaders) {
+        // --- SHADERS PROPERTY INSPECTOR ---
         if (gui.m_selected_effect_idx >= 0 && gui.m_selected_effect_idx < static_cast<int>(gui.m_effects.size())) {
             auto &fx = gui.m_effects[gui.m_selected_effect_idx];
 
+            bool prev_en = fx.enabled;
+            if (ImGui::Checkbox("##insp_fx_enable", &fx.enabled)) {
+                bool nxt_en = fx.enabled;
+                fx.enabled = prev_en;
+                gui.notify_before_edit((nxt_en ? "Enable " : "Disable ") + fx.name);
+                fx.enabled = nxt_en;
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("insp_shader_enable", fx.name + " Enable", "checkbox", fx.enabled);
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(fx.enabled ? ImGui::GetStyleColorVec4(ImGuiCol_CheckMark) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "%s", fx.name.c_str());
+
+            const char *eng = fx.engine_type.empty() ? "Shader" : fx.engine_type.c_str();
+            const float eng_w = ImGui::CalcTextSize(eng).x + 12.0f;
+            const float badge_x = ImGui::GetWindowContentRegionMax().x - eng_w;
+            if (badge_x > ImGui::GetCursorPosX() + 8.0f) {
+                ImGui::SameLine(badge_x);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("[%s]", eng);
+            }
+
+            // Compile status / passes / warnings summary
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "%s", fx.name.c_str());
-            ImGui::PopTextWrapPos();
-
-            ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextDisabled("Source: %s (%s)", fx.file_path.c_str(), fx.engine_type.c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            std::string cur_cat;
-            for (size_t u_idx = 0; u_idx < fx.uniforms.size(); ++u_idx) {
-                auto &u = fx.uniforms[u_idx];
-
-                if (!u.category.empty() && u.category != cur_cat) {
-                    cur_cat = u.category;
-                    ImGui::Spacing();
-                    ImGui::PushTextWrapPos(0.0f);
-                    ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.88f, 1.0f), "[ %s ]", cur_cat.c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::Separator();
+            if (!fx.compile_error.empty()) {
+                ImGui::TextColored(ImVec4(0.95f, 0.42f, 0.40f, 1.0f), "Compile Error (%zu params)", fx.uniforms.size());
+                ImGui::SameLine(0.0f, 6.0f);
+                if (ImGui::SmallButton(gui.m_inspector_show_errors ? "Hide##err" : "Details##err")) {
+                    gui.m_inspector_show_errors = !gui.m_inspector_show_errors;
                 }
-
-                ImGui::PushID(static_cast<int>(u_idx));
-
-                bool uniform_changed = false;
-                switch (u.type) {
-                case ShaderLabUniform::Type::Float: {
-                    ImGui::PushTextWrapPos(0.0f);
-                    ImGui::TextUnformatted(u.label.c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::SetNextItemWidth(-1.0f);
-                    if (ImGui::SliderFloat("##val", &u.float_val, u.min_val, u.max_val, "%.3f")) {
-                        uniform_changed = true;
-                    }
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                        u.float_val = u.default_float;
-                        uniform_changed = true;
-                    }
-                    break;
+                if (gui.m_inspector_show_errors) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.62f, 0.58f, 1.0f), "%s", fx.compile_error.c_str());
                 }
-                case ShaderLabUniform::Type::Int: {
-                    ImGui::PushTextWrapPos(0.0f);
-                    ImGui::TextUnformatted(u.label.c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::SetNextItemWidth(-1.0f);
-                    if (ImGui::SliderInt("##val", &u.int_val, static_cast<int>(u.min_val), static_cast<int>(u.max_val))) {
-                        uniform_changed = true;
+            } else {
+                const int pcnt = fx.pass_count > 0 ? fx.pass_count : 1;
+                const size_t wcnt = fx.warnings.size();
+                if (wcnt > 0) {
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("%d %s | %zu params |", pcnt, pcnt == 1 ? "pass" : "passes", fx.uniforms.size());
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.76f, 0.38f, 1.0f));
+                    char warn_lbl[48];
+                    std::snprintf(warn_lbl, sizeof(warn_lbl), "%zu warn%s##warn_tog", wcnt, wcnt == 1 ? "" : "s");
+                    if (ImGui::SmallButton(warn_lbl)) {
+                        gui.m_inspector_show_errors = !gui.m_inspector_show_errors;
                     }
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                        u.int_val = u.default_int;
-                        uniform_changed = true;
-                    }
-                    break;
-                }
-                case ShaderLabUniform::Type::Bool: {
-                    if (ImGui::Checkbox(u.label.c_str(), &u.bool_val)) {
-                        uniform_changed = true;
-                    }
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                        u.bool_val = u.default_bool;
-                        uniform_changed = true;
-                    }
-                    break;
-                }
-                case ShaderLabUniform::Type::Color3: {
-                    ImGui::PushTextWrapPos(0.0f);
-                    ImGui::TextUnformatted(u.label.c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::SetNextItemWidth(-1.0f);
-                    if (ImGui::ColorEdit3("##val", u.color_val)) {
-                        uniform_changed = true;
-                    }
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                        for (int c = 0; c < 3; ++c) u.color_val[c] = u.default_color[c];
-                        uniform_changed = true;
-                    }
-                    break;
-                }
-                case ShaderLabUniform::Type::Color4: {
-                    ImGui::PushTextWrapPos(0.0f);
-                    ImGui::TextUnformatted(u.label.c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::SetNextItemWidth(-1.0f);
-                    if (ImGui::ColorEdit4("##val", u.color_val)) {
-                        uniform_changed = true;
-                    }
-                    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
-                        for (int c = 0; c < 4; ++c) u.color_val[c] = u.default_color[c];
-                        uniform_changed = true;
-                    }
-                    break;
-                }
-                case ShaderLabUniform::Type::Enum: {
-                    ImGui::PushTextWrapPos(0.0f);
-                    ImGui::TextUnformatted(u.label.c_str());
-                    ImGui::PopTextWrapPos();
-                    ImGui::SetNextItemWidth(-1.0f);
-                    if (!u.enum_items.empty()) {
-                        std::vector<const char *> items;
-                        for (const auto &item : u.enum_items) items.push_back(item.c_str());
-                        if (ImGui::Combo("##val", &u.enum_selected, items.data(), static_cast<int>(items.size()))) {
-                            uniform_changed = true;
+                    ImGui::PopStyleColor();
+                    if (gui.m_inspector_show_errors) {
+                        for (const auto &w : fx.warnings) {
+                            ImGui::TextColored(ImVec4(0.90f, 0.78f, 0.48f, 0.95f), "%s", w.c_str());
                         }
                     }
-                    break;
+                } else {
+                    ImGui::TextDisabled("%d %s | %zu params", pcnt, pcnt == 1 ? "pass" : "passes", fx.uniforms.size());
                 }
-                }
-                if (uniform_changed) {
-                    gui.mark_active_document_dirty();
-                }
+            }
+            ImGui::PopTextWrapPos();
 
-                if (!u.tooltip.empty() && ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("%s\nDouble-click to reset to default", u.tooltip.c_str());
+            if (!fx.uniforms.empty()) {
+                const bool has_q = (gui.m_param_search_buffer[0] != '\0');
+                const float clear_w = has_q ? 22.0f : 0.0f;
+                const float bar_w = has_q ? -(clear_w + 4.0f) : -1.0f;
+                ImGui::SetNextItemWidth(bar_w);
+                ImGui::InputTextWithHint("##ParamSearch", "Search parameters...", gui.m_param_search_buffer, sizeof(gui.m_param_search_buffer));
+                gui.register_dom_last_item("filter_params", "Search parameters", "input");
+                if (has_q) {
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("X##clr_param_q")) {
+                        gui.m_param_search_buffer[0] = '\0';
+                    }
                 }
+            }
+            ImGui::Separator();
 
-                ImGui::PopID();
-                ImGui::Spacing();
+            std::string q = to_lower_str(gui.m_param_search_buffer);
+
+            struct CatGroup {
+                std::string title;
+                bool default_closed = false;
+                std::vector<size_t> indices;
+            };
+            std::vector<CatGroup> groups;
+            std::unordered_map<std::string, size_t> group_map;
+
+            for (size_t u_idx = 0; u_idx < fx.uniforms.size(); ++u_idx) {
+                const auto &u = fx.uniforms[u_idx];
+                if (!q.empty()) {
+                    if (to_lower_str(u.label).find(q) == std::string::npos &&
+                        to_lower_str(u.name).find(q) == std::string::npos &&
+                        to_lower_str(u.category).find(q) == std::string::npos) {
+                        continue;
+                    }
+                }
+                const std::string cat_key = u.category.empty() ? "General" : u.category;
+                auto it = group_map.find(cat_key);
+                if (it == group_map.end()) {
+                    size_t gi = groups.size();
+                    group_map[cat_key] = gi;
+                    groups.push_back({ cat_key, u.category_closed, { u_idx } });
+                } else {
+                    groups[it->second].indices.push_back(u_idx);
+                    if (!u.category_closed) groups[it->second].default_closed = false;
+                }
+            }
+
+            if (groups.empty()) {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextDisabled(fx.uniforms.empty() ? "No editable parameters." : "No parameters match filter.");
+                ImGui::PopTextWrapPos();
+            } else {
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 3.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(3.0f, 2.0f));
+
+                for (size_t gi = 0; gi < groups.size(); ++gi) {
+                    const auto &grp = groups[gi];
+                    const bool skip_header = (groups.size() == 1 && grp.title == "General" && !grp.default_closed);
+                    bool open = true;
+                    if (!skip_header) {
+                        if (!q.empty()) {
+                            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+                        } else {
+                            ImGui::SetNextItemOpen(!grp.default_closed, ImGuiCond_Once);
+                        }
+                        std::string hdr_id = grp.title + "##cat_" + std::to_string(gui.m_selected_effect_idx) + "_" + std::to_string(gi);
+                        open = ImGui::CollapsingHeader(hdr_id.c_str());
+                    }
+                    if (!open) continue;
+
+                    int tbl_seq = 0;
+                    bool tbl_open = false;
+                    auto ensure_table = [&]() -> bool {
+                        if (!tbl_open) {
+                            std::string tbl_id = "##propgrid_" + std::to_string(gui.m_selected_effect_idx) + "_" + std::to_string(gi) + "_" + std::to_string(tbl_seq++);
+                            tbl_open = ImGui::BeginTable(tbl_id.c_str(), 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX);
+                            if (tbl_open) {
+                                ImGui::TableSetupColumn("Param", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+                                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.58f);
+                                ImGui::TableSetupColumn("Rst", ImGuiTableColumnFlags_WidthFixed, 20.0f);
+                            }
+                        }
+                        return tbl_open;
+                    };
+                    auto close_table = [&]() {
+                        if (tbl_open) {
+                            ImGui::EndTable();
+                            tbl_open = false;
+                        }
+                    };
+
+                    for (size_t u_idx : grp.indices) {
+                        auto &u = fx.uniforms[u_idx];
+
+                        if (!u.ui_text.empty()) {
+                            close_table();
+                            ImGui::PushTextWrapPos(0.0f);
+                            ImGui::TextDisabled("%s", u.ui_text.c_str());
+                            ImGui::PopTextWrapPos();
+                            ImGui::Spacing();
+                            bool label_blank = true;
+                            for (char ch : u.label) {
+                                if (!std::isspace(static_cast<unsigned char>(ch))) { label_blank = false; break; }
+                            }
+                            if (label_blank && (u.ui_type == "text" || u.enum_items.empty())) {
+                                continue;
+                            }
+                        }
+
+                        if (ensure_table()) {
+                            ImGui::TableNextRow();
+                            ImGui::PushID(static_cast<int>(u_idx));
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::AlignTextToFramePadding();
+                            const char *lbl = u.label.empty() ? u.name.c_str() : u.label.c_str();
+                            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+                            ImGui::TextUnformatted(lbl);
+                            ImGui::PopTextWrapPos();
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                                if (!u.tooltip.empty()) {
+                                    ImGui::SetTooltip("%s\n\n%s", lbl, u.tooltip.c_str());
+                                } else {
+                                    ImGui::SetTooltip("%s (%s)", lbl, u.name.c_str());
+                                }
+                            }
+
+                            ImGui::TableSetColumnIndex(1);
+                            draw_uniform_control(gui, fx, gui.m_selected_effect_idx, u, u_idx);
+
+                            ImGui::TableSetColumnIndex(2);
+                            const bool is_def = u.is_default();
+                            const float fh = ImGui::GetFrameHeight();
+                            if (ImGui::InvisibleButton("##rst_param", ImVec2(18.0f, fh)) && !is_def) {
+                                gui.notify_before_edit("Reset " + (u.label.empty() ? u.name : u.label));
+                                u.reset_to_default();
+                                gui.mark_active_document_dirty();
+                            }
+                            bool rst_hov = ImGui::IsItemHovered();
+                            draw_reset_vector_icon(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), !is_def, rst_hov);
+                            if (rst_hov && !is_def) {
+                                ImGui::SetTooltip("Reset to default");
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    close_table();
+                }
+                ImGui::PopStyleVar(2);
             }
         } else {
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("Select an effect on the left to configure its parameters.");
             ImGui::PopTextWrapPos();
         }
-    } else if (gui.m_right_panel_tab == 1) {
+        } else if (gui.m_active_tool == ActiveTool::Hand) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "VIEWPORT & NAVIGATION");
+            ImGui::PopTextWrapPos();
+            ImGui::Separator();
+
+            const float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (ImGui::Button("Fit Canvas", ImVec2(half_w, 24.0f))) gui.m_req_fit_view = true;
+            ImGui::SameLine();
+            if (ImGui::Button("100% Zoom", ImVec2(half_w, 24.0f))) gui.m_req_100_view = true;
+            if (ImGui::Button("200% Zoom", ImVec2(half_w, 24.0f))) gui.m_req_200_view = true;
+            ImGui::SameLine();
+            if (ImGui::Button("Reset View", ImVec2(half_w, 24.0f))) gui.m_req_reset_view = true;
+
+            ImGui::Spacing();
+            ImGui::Checkbox("Static Zoom (Center-anchored)", &gui.m_static_zoom);
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("Drag on canvas to pan, scroll wheel to zoom.");
+            ImGui::PopTextWrapPos();
+        } else if (gui.m_active_tool == ActiveTool::Depth) {
         // --- TAB 1: 3D DEPTH ---
         if (!gui.m_has_depth) {
             ImGui::PushTextWrapPos(0.0f);
@@ -283,7 +589,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", gui.m_depth_status_text.c_str());
             ImGui::PopTextWrapPos();
         }
-    } else if (gui.m_right_panel_tab == 2) {
+        } else if (gui.m_active_tool == ActiveTool::AiInpaint) {
         // --- TAB 2: AI INPAINT ---
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "AI INPAINT TOOL (LAMA)");
@@ -334,6 +640,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         bool has_mask_edits = erase_tool.has_mask_edits() && !is_erasing_busy;
         if (!has_mask_edits) ImGui::BeginDisabled();
         if (ImGui::Button("Clear Mask (Esc)", ImVec2(half_btn, 24.0f))) {
+            gui.notify_before_edit("Clear Mask");
             gui.clear_erase_strokes();
             gui.m_req_clear_mask = true;
         }
@@ -415,20 +722,201 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Update 3D depth map after erasing objects");
             if (depth_busy) ImGui::EndDisabled();
         }
-        } else if (gui.m_right_panel_tab == 3) {
+        } else if (gui.m_active_tool == ActiveTool::Upscale) {
             if (gui.render_upscale_tab_fn) {
                 gui.render_upscale_tab_fn();
             } else {
                 UpscaleManager::get().render_upscale_tab(
                     gui, gui.has_loaded_image(), gui.m_last_img_w, gui.m_last_img_h, gui.m_has_depth, false);
             }
-        } else if (gui.m_right_panel_tab == 4) {
+        } else if (gui.m_active_tool == ActiveTool::Text) {
             if (gui.render_text_tab_fn) {
                 gui.render_text_tab_fn();
             } else {
                 shaderlab::TextToolEngine::get().render_text_tab(
                     gui, gui.has_loaded_image(), gui.get_text_caret_preview().active, false);
             }
+        } else if (gui.m_active_tool == ActiveTool::Move) {
+            float ox = gui.m_active_layer_view.offset_x;
+            float oy = gui.m_active_layer_view.offset_y;
+            float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            ImGui::BeginDisabled(gui.m_active_layer_view.lock_position);
+            ImGui::TextDisabled("Position");
+            ImGui::SetNextItemWidth(half_w);
+            if (ImGui::DragFloat("##move_x", &ox, 1.0f, -8192.0f, 8192.0f, "X: %.1f px")) {
+                gui.notify_before_edit("Move Layer", "move_drag_x_panel");
+                gui.m_active_layer_view.offset_x = ox;
+                gui.m_has_pending_abs_offset = true;
+                gui.m_pending_abs_offset_x = ox;
+                gui.m_pending_abs_offset_y = oy;
+                if (gui.on_set_layer_offset) gui.on_set_layer_offset(ox, oy);
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("move_input_x", "X Offset", "slider", false, !gui.m_active_layer_view.lock_position);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(half_w);
+            if (ImGui::DragFloat("##move_y", &oy, 1.0f, -8192.0f, 8192.0f, "Y: %.1f px")) {
+                gui.notify_before_edit("Move Layer", "move_drag_y_panel");
+                gui.m_active_layer_view.offset_y = oy;
+                gui.m_has_pending_abs_offset = true;
+                gui.m_pending_abs_offset_x = ox;
+                gui.m_pending_abs_offset_y = oy;
+                if (gui.on_set_layer_offset) gui.on_set_layer_offset(ox, oy);
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("move_input_y", "Y Offset", "slider", false, !gui.m_active_layer_view.lock_position);
+
+            if (ImGui::Button("Center Layer", ImVec2(-1.0f, 24.0f))) {
+                gui.notify_before_edit("Center Layer");
+                gui.m_active_layer_view.offset_x = 0.0f;
+                gui.m_active_layer_view.offset_y = 0.0f;
+                gui.m_req_center_layer = true;
+                if (gui.on_center_layer) gui.on_center_layer();
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("move_btn_center", "Center Layer", "button", false, !gui.m_active_layer_view.lock_position);
+            ImGui::EndDisabled();
+
+            ImGui::Checkbox("Show Layer Bounds", &gui.m_show_layer_bounds);
+            gui.register_dom_last_item("move_chk_bounds", "Show Layer Bounds", "checkbox", gui.m_show_layer_bounds, true);
+            if (gui.m_active_layer_view.lock_position) {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.35f, 1.0f), "Layer position is locked.");
+                ImGui::PopTextWrapPos();
+            } else {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextDisabled("Shift: constrain axis | Arrows: nudge");
+                ImGui::PopTextWrapPos();
+            }
+        } else if (gui.m_active_tool == ActiveTool::Rotate) {
+            const float base_quad = std::round(HorizonAlignState::normalize_angle_signed180(gui.m_last_angle) / 90.0f) * 90.0f;
+            float fine_angle = HorizonAlignState::normalize_angle_signed180(gui.m_last_angle - base_quad);
+            ImGui::TextUnformatted("Fine Angle");
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##rot_angle", &fine_angle, -45.0f, 45.0f, "%.2f deg")) {
+                gui.apply_rotation_delta(base_quad + fine_angle, "Rotate", "rot_slider_right");
+            }
+            gui.m_is_dragging_angle_slider = ImGui::IsItemActive();
+            gui.register_dom_last_item("rot_slider_angle", "Angle", "slider", gui.m_is_dragging_angle_slider, true);
+
+            ImGui::Spacing();
+            float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (ImGui::Button("90 CCW", ImVec2(half_w, 24.0f))) gui.apply_rotation_delta(gui.m_last_angle - 90.0f, "Rotate 90 CCW");
+            gui.register_dom_last_item("rot_btn_ccw90", "90 CCW", "button", false, true);
+            ImGui::SameLine();
+            if (ImGui::Button("90 CW", ImVec2(half_w, 24.0f))) gui.apply_rotation_delta(gui.m_last_angle + 90.0f, "Rotate 90 CW");
+            gui.register_dom_last_item("rot_btn_cw90", "90 CW", "button", false, true);
+
+            if (ImGui::Button("Flip H", ImVec2(half_w, 24.0f))) {
+                gui.notify_before_edit("Flip Horizontal");
+                gui.m_horizon_state.flip_horizontal = !gui.m_horizon_state.flip_horizontal;
+                gui.m_req_flip_horizontal = true;
+                if (gui.on_flip_layer) gui.on_flip_layer(true, false);
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("rot_btn_flip_h", "Flip H", "button", gui.m_horizon_state.flip_horizontal, true);
+            ImGui::SameLine();
+            if (ImGui::Button("Flip V", ImVec2(half_w, 24.0f))) {
+                gui.notify_before_edit("Flip Vertical");
+                gui.m_horizon_state.flip_vertical = !gui.m_horizon_state.flip_vertical;
+                gui.m_req_flip_vertical = true;
+                if (gui.on_flip_layer) gui.on_flip_layer(false, true);
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("rot_btn_flip_v", "Flip V", "button", gui.m_horizon_state.flip_vertical, true);
+
+            ImGui::Spacing();
+            if (ImGui::Button("Reset Rotation", ImVec2(-1.0f, 24.0f))) {
+                gui.apply_rotation_delta(0.0f, "Reset Rotation");
+                gui.m_horizon_state.flip_horizontal = false;
+                gui.m_horizon_state.flip_vertical = false;
+            }
+            gui.register_dom_last_item("rot_btn_reset", "Reset", "button", false, true);
+
+            ImGui::Spacing();
+            if (ImGui::Checkbox("Constrain to Image", &gui.m_horizon_state.auto_scale_to_fit)) {
+                gui.m_req_set_viewport_angle = true;
+                gui.m_target_viewport_angle = gui.m_last_angle;
+                if (gui.on_rotate_apply) gui.on_rotate_apply(gui.m_last_angle, gui.m_horizon_state.auto_scale_to_fit);
+            }
+            gui.register_dom_last_item("rot_chk_constrain", "Constrain to Image", "checkbox", gui.m_horizon_state.auto_scale_to_fit, true);
+        } else if (gui.m_active_tool == ActiveTool::Crop) {
+            const char *preset_names[CropToolState::kPresetCount] = {
+                "Freeform (Unconstrained)", "Original Ratio", "1:1 (Square)",
+                "16:9 (Widescreen)", "9:16 (Vertical / Reel)", "4:3 (Standard Photo)",
+                "3:2 (35mm DSLR)", "4:5 (Portrait Social)", "21:9 (Ultrawide Cinema)"
+            };
+            int preset_idx = static_cast<int>(gui.m_crop_state.preset);
+            ImGui::TextUnformatted("Aspect Ratio");
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::Combo("##crop_preset", &preset_idx, preset_names, CropToolState::kPresetCount)) {
+                gui.m_crop_state.preset = static_cast<CropToolState::Preset>(preset_idx);
+                gui.m_crop_state.aspect_swapped = false;
+                gui.m_crop_state.apply_preset_ratio(gui.m_last_img_w, gui.m_last_img_h);
+            }
+            gui.register_dom_last_item("crop_combo_preset", CropToolState::get_preset_name(gui.m_crop_state.preset), "combo", false, true);
+
+            const auto prect = gui.m_crop_state.get_pixel_rect(gui.m_last_img_w, gui.m_last_img_h);
+            ImGui::Text("Size: %d x %d px", prect.w, prect.h);
+            ImGui::Spacing();
+
+            float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (ImGui::Button("Swap W/H", ImVec2(half_w, 24.0f))) gui.m_crop_state.swap_orientation(gui.m_last_img_w, gui.m_last_img_h);
+            gui.register_dom_last_item("crop_btn_swap", "Swap W/H", "button", gui.m_crop_state.aspect_swapped, true);
+            ImGui::SameLine();
+            if (ImGui::Button("Reset", ImVec2(half_w, 24.0f))) gui.m_crop_state.reset(gui.m_last_img_w, gui.m_last_img_h);
+            gui.register_dom_last_item("crop_btn_reset", "Reset", "button", false, true);
+
+            if (ImGui::Button("Cancel (Esc)", ImVec2(half_w, 24.0f))) gui.cancel_crop_tool();
+            gui.register_dom_last_item("crop_btn_cancel", "Cancel (Esc)", "button", false, true);
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.50f, 0.30f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.62f, 0.38f, 1.00f));
+            if (ImGui::Button("Apply (Enter)", ImVec2(half_w, 24.0f))) gui.trigger_apply_crop();
+            ImGui::PopStyleColor(2);
+            gui.register_dom_last_item("crop_btn_apply", "Apply Crop (Enter)", "button", false, gui.m_last_img_w > 0 && gui.m_last_img_h > 0);
+        } else if (gui.m_active_tool == ActiveTool::RasterErase) {
+            ImGui::TextUnformatted("Brush Size");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##eraser_size", &gui.m_raster_eraser.brush_size, 1.0f, 500.0f, "%.0f px");
+            gui.register_dom_last_item("eraser_slider_size", "Brush Size", "slider", ImGui::IsItemActive(), true);
+
+            ImGui::TextUnformatted("Hardness");
+            float hard_pct = gui.m_raster_eraser.brush_hardness * 100.0f;
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##eraser_hard", &hard_pct, 0.0f, 100.0f, "%.0f%%")) {
+                gui.m_raster_eraser.brush_hardness = std::clamp(hard_pct * 0.01f, 0.0f, 1.0f);
+            }
+            gui.register_dom_last_item("eraser_slider_hardness", "Hardness", "slider", ImGui::IsItemActive(), true);
+
+            ImGui::TextUnformatted("Opacity");
+            float opac_pct = gui.m_raster_eraser.brush_opacity * 100.0f;
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##eraser_opac", &opac_pct, 1.0f, 100.0f, "%.0f%%")) {
+                gui.m_raster_eraser.brush_opacity = std::clamp(opac_pct * 0.01f, 0.01f, 1.0f);
+            }
+            gui.register_dom_last_item("eraser_slider_opacity", "Opacity", "slider", ImGui::IsItemActive(), true);
+
+            if (gui.m_active_layer_view.lock_pixels || gui.m_active_layer_view.lock_alpha) {
+                ImGui::Spacing();
+                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "Layer Alpha/Pixels Locked");
+            }
+        } else if (gui.m_active_tool == ActiveTool::Split) {
+            ImGui::TextUnformatted("Divider Position");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##split_pos", &gui.m_before_after_split, -1.0f, 1.0f, "%.2f");
+            if (ImGui::Button("Center Divider", ImVec2(-1.0f, 24.0f))) {
+                gui.m_before_after_split = 0.0f;
+            }
+            gui.register_dom_last_item("split_btn_center", "Center Divider", "button", false, true);
+            ImGui::Spacing();
+            ImGui::TextDisabled("Drag the vertical amber bar on the canvas.");
+        }
+
+        if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelTop)) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            shaderlab::ReShadeAddonHost::get().render_docked_addons(shaderlab::AddonDockTarget::RightPanelTop);
         }
 
         ImGui::EndChild();
@@ -436,18 +924,19 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         ImGui::PopStyleVar();
 
         // Pinned Bottom Action Button (24px height, matches left panel buttons)
-        if (gui.m_right_panel_tab == 0) {
+        if (show_shaders) {
             bool has_effect = (gui.m_selected_effect_idx >= 0 && gui.m_selected_effect_idx < static_cast<int>(gui.m_effects.size()));
             if (!has_effect) ImGui::BeginDisabled();
             if (ImGui::Button("Reset Parameters to Default", ImVec2(-1.0f, bottom_btn_h))) {
                 if (has_effect) {
+                    gui.notify_before_edit("Reset " + gui.m_effects[gui.m_selected_effect_idx].name + " Parameters");
                     gui.m_effects[gui.m_selected_effect_idx].reset_uniforms();
                     gui.mark_active_document_dirty();
                 }
             }
             gui.register_dom_last_item("btn_reset_defaults", "Reset Parameters to Default", "button", false, has_effect);
             if (!has_effect) ImGui::EndDisabled();
-        } else if (gui.m_right_panel_tab == 1) {
+        } else if (gui.m_active_tool == ActiveTool::Depth) {
             auto &depth_mgr = DepthManager::get();
             auto &req = ToolRequirements::get();
             bool is_downloading = depth_mgr.is_downloading() || req.is_depth_downloading();
@@ -490,7 +979,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                 }
                 gui.register_dom_last_item("depth_btn_generate", "Generate 3D Depth Map", "button");
             }
-        } else if (gui.m_right_panel_tab == 2) {
+        } else if (gui.m_active_tool == ActiveTool::AiInpaint) {
             auto &erase_tool = EraseTool::get();
             auto &req = ToolRequirements::get();
             bool is_downloading = erase_tool.is_downloading() || req.is_lama_downloading();
@@ -530,9 +1019,9 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                 gui.register_dom_last_item("erase_btn_inpaint", "Inpaint Selection", "button", false, has_mask);
                 if (!has_mask) ImGui::EndDisabled();
             }
-        } else if (gui.m_right_panel_tab == 3) {
+        } else if (gui.m_active_tool == ActiveTool::Upscale) {
             UpscaleManager::get().render_upscale_bottom_button(gui, gui.has_loaded_image());
-        } else if (gui.m_right_panel_tab == 4) {
+        } else if (gui.m_active_tool == ActiveTool::Text) {
             shaderlab::TextToolEngine::get().render_text_bottom_button(
                 gui, gui.has_loaded_image(), gui.get_text_caret_preview().active);
         }
@@ -541,8 +1030,8 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
     ImGui::EndChild(); // ##TopContextSection
 
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.21f, 0.24f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.52f, 0.80f, 1.0f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.38f, 0.62f, 0.92f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
     ImGui::Button("##right_panel_splitter", ImVec2(-1.0f, splitter_h));
     if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
@@ -561,6 +1050,10 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         gui.render_layers_panel_fn();
     } else {
         ImGui::TextDisabled("Layers panel unavailable.");
+    }
+    if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelBottom)) {
+        ImGui::Separator();
+        shaderlab::ReShadeAddonHost::get().render_docked_addons(shaderlab::AddonDockTarget::RightPanelBottom);
     }
     ImGui::EndChild();
 

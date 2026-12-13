@@ -3,9 +3,14 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -36,8 +41,19 @@ public:
     );
 
     bool has_runtime(const std::string &effect_key) const;
+    bool is_compiling(const std::string &effect_key) const;
+    void enqueue_precompile(const std::filesystem::path &path, uint32_t width, uint32_t height, bool high_priority = false);
     void remove_runtime(const std::string &effect_key);
     void clear_external_runtimes();
+
+    static std::vector<std::filesystem::path> discover_shader_files();
+
+    int scan_and_load_shaders(
+        ID3D11Device *device,
+        uint32_t width,
+        uint32_t height,
+        std::vector<ShaderLabEffect> &out_effects
+    );
 
     ID3D11ShaderResourceView *process(
         ID3D11DeviceContext *context,
@@ -72,6 +88,12 @@ private:
     );
     static std::string make_runtime_key(const ShaderLabEffect &effect);
     ID3D11SamplerState *select_sampler(int filter_mode, int address_mode) const;
+    ID3D11ShaderResourceView *prepare_reshade_depth(
+        ID3D11DeviceContext *context,
+        ID3D11ShaderResourceView *depth_srv,
+        uint32_t width,
+        uint32_t height
+    );
 
     ComPtr<ID3D11Device> m_device;
     ComPtr<ID3D11VertexShader> m_vs;
@@ -101,6 +123,42 @@ private:
     ComPtr<ID3D11PixelShader> m_ps_vignette;
     ComPtr<ID3D11PixelShader> m_ps_filmgrain;
     ComPtr<ID3D11PixelShader> m_ps_passthrough;
+    ComPtr<ID3D11PixelShader> m_ps_depth_encode;
+
+    uint32_t m_depth_w = 0;
+    uint32_t m_depth_h = 0;
+    ComPtr<ID3D11Texture2D> m_reshade_depth_tex;
+    ComPtr<ID3D11RenderTargetView> m_reshade_depth_rtv;
+    ComPtr<ID3D11ShaderResourceView> m_reshade_depth_srv;
+
+    struct CompileRequest {
+        std::string key;
+        std::filesystem::path path;
+        uint32_t width = 1280;
+        uint32_t height = 720;
+        uint64_t generation = 0;
+    };
+    struct CompileResult {
+        std::string key;
+        std::unique_ptr<shaderlab::CompiledEffectRuntime> runtime;
+        std::string error;
+        uint64_t generation = 0;
+        bool ok = false;
+    };
+    void start_compiler_thread();
+    void stop_compiler_thread();
+    void enqueue_compile_internal(const std::string &key, const std::filesystem::path &path, uint32_t width, uint32_t height, bool high_priority);
+    void drain_completed_compiles();
+
+    shaderlab::SharedRtPool m_shared_rts;
+    mutable std::mutex m_compile_mtx;
+    std::condition_variable m_compile_cv;
+    std::deque<CompileRequest> m_compile_queue;
+    std::unordered_set<std::string> m_queued_or_compiling_keys;
+    std::vector<CompileResult> m_completed_compiles;
+    std::thread m_compile_thread;
+    bool m_stop_compiler = false;
+    std::atomic<uint64_t> m_generation{1};
 
     std::unordered_map<std::string, std::unique_ptr<shaderlab::CompiledEffectRuntime>> m_runtimes;
     std::unordered_set<std::string> m_failed_compile_keys;

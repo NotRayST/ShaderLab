@@ -1,4 +1,5 @@
 #include "effect_pipeline.h"
+#include "reshade_addon_host.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cctype>
@@ -32,6 +33,17 @@ SamplerState g_Smp : register(s0);
 float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     return g_Tex.Sample(g_Smp, uv);
+}
+)HLSL";
+
+const char *kBuiltinDepthEncodePS = R"HLSL(
+Texture2D g_Tex : register(t0);
+SamplerState g_Smp : register(s0);
+
+float PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float d = saturate(g_Tex.Sample(g_Smp, uv).r);
+    return (d * 1000.0) / (1.0 + d * 999.0);
 }
 )HLSL";
 
@@ -198,13 +210,19 @@ bool EffectPipeline::initialize(ID3D11Device *device) {
         return false;
     }
 
+    start_compiler_thread();
     m_initialized = true;
     return true;
 }
 
 void EffectPipeline::shutdown() {
+    stop_compiler_thread();
     m_runtimes.clear();
+    m_shared_rts.clear();
     m_failed_compile_keys.clear();
+    m_reshade_depth_tex.Reset(); m_reshade_depth_rtv.Reset(); m_reshade_depth_srv.Reset();
+    m_depth_w = 0; m_depth_h = 0;
+    m_ps_depth_encode.Reset();
     m_tex_a.Reset(); m_rtv_a.Reset(); m_srv_a.Reset();
     m_tex_b.Reset(); m_rtv_b.Reset(); m_srv_b.Reset();
     m_ps_sharpen.Reset(); m_ps_vignette.Reset(); m_ps_filmgrain.Reset(); m_ps_passthrough.Reset();
@@ -223,15 +241,17 @@ void EffectPipeline::shutdown() {
 }
 
 bool EffectPipeline::compile_builtin_shaders(ID3D11Device *device) {
-    ComPtr<ID3DBlob> vs_blob, ps_pt, ps_sh, ps_vg, ps_fg;
+    ComPtr<ID3DBlob> vs_blob, ps_pt, ps_de, ps_sh, ps_vg, ps_fg;
     if (!compile_builtin_shader(kBuiltinVS, "VSMain", "vs_5_0", vs_blob)) return false;
     if (!compile_builtin_shader(kBuiltinPassthroughPS, "PSMain", "ps_5_0", ps_pt)) return false;
+    if (!compile_builtin_shader(kBuiltinDepthEncodePS, "PSMain", "ps_5_0", ps_de)) return false;
     if (!compile_builtin_shader(kBuiltinSharpenPS, "PSMain", "ps_5_0", ps_sh)) return false;
     if (!compile_builtin_shader(kBuiltinVignettePS, "PSMain", "ps_5_0", ps_vg)) return false;
     if (!compile_builtin_shader(kBuiltinFilmGrainPS, "PSMain", "ps_5_0", ps_fg)) return false;
 
     if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &m_vs))) return false;
     if (FAILED(device->CreatePixelShader(ps_pt->GetBufferPointer(), ps_pt->GetBufferSize(), nullptr, &m_ps_passthrough))) return false;
+    if (FAILED(device->CreatePixelShader(ps_de->GetBufferPointer(), ps_de->GetBufferSize(), nullptr, &m_ps_depth_encode))) return false;
     if (FAILED(device->CreatePixelShader(ps_sh->GetBufferPointer(), ps_sh->GetBufferSize(), nullptr, &m_ps_sharpen))) return false;
     if (FAILED(device->CreatePixelShader(ps_vg->GetBufferPointer(), ps_vg->GetBufferSize(), nullptr, &m_ps_vignette))) return false;
     if (FAILED(device->CreatePixelShader(ps_fg->GetBufferPointer(), ps_fg->GetBufferSize(), nullptr, &m_ps_filmgrain))) return false;
@@ -355,7 +375,8 @@ bool EffectPipeline::load_and_compile_shader(
             height > 0 ? height : 1080u,
             out_effect,
             *rt,
-            out_error)) {
+            out_error,
+            &m_shared_rts)) {
         return false;
     }
 
@@ -369,15 +390,360 @@ bool EffectPipeline::has_runtime(const std::string &effect_key) const {
     return m_runtimes.find(normalize_key(effect_key)) != m_runtimes.end();
 }
 
+bool EffectPipeline::is_compiling(const std::string &effect_key) const {
+    std::lock_guard<std::mutex> lk(m_compile_mtx);
+    return m_queued_or_compiling_keys.find(normalize_key(effect_key)) != m_queued_or_compiling_keys.end();
+}
+
+void EffectPipeline::start_compiler_thread() {
+    stop_compiler_thread();
+    {
+        std::lock_guard<std::mutex> lk(m_compile_mtx);
+        m_stop_compiler = false;
+    }
+    m_compile_thread = std::thread([this]() {
+        for (;;) {
+            CompileRequest req;
+            {
+                std::unique_lock<std::mutex> lk(m_compile_mtx);
+                m_compile_cv.wait(lk, [this]() { return m_stop_compiler || !m_compile_queue.empty(); });
+                if (m_stop_compiler && m_compile_queue.empty()) break;
+                if (m_stop_compiler) break;
+                req = std::move(m_compile_queue.front());
+                m_compile_queue.pop_front();
+            }
+            if (req.generation != m_generation.load()) {
+                std::lock_guard<std::mutex> lk(m_compile_mtx);
+                m_queued_or_compiling_keys.erase(req.key);
+                continue;
+            }
+            auto rt = std::make_unique<shaderlab::CompiledEffectRuntime>();
+            ShaderLabEffect temp_eff;
+            std::string err;
+            bool ok = false;
+            if (m_device) {
+                ok = shaderlab::UniversalHlslParser::parse_and_compile_shader_file(
+                    m_device.Get(), req.path, req.width > 0 ? req.width : 1280u, req.height > 0 ? req.height : 720u,
+                    temp_eff, *rt, err, &m_shared_rts);
+            }
+            CompileResult res;
+            res.key = req.key;
+            res.runtime = ok ? std::move(rt) : nullptr;
+            res.error = std::move(err);
+            res.generation = req.generation;
+            res.ok = ok;
+            {
+                std::lock_guard<std::mutex> lk(m_compile_mtx);
+                m_completed_compiles.push_back(std::move(res));
+            }
+        }
+    });
+}
+
+void EffectPipeline::stop_compiler_thread() {
+    {
+        std::lock_guard<std::mutex> lk(m_compile_mtx);
+        m_stop_compiler = true;
+        m_compile_queue.clear();
+    }
+    m_compile_cv.notify_all();
+    if (m_compile_thread.joinable()) {
+        m_compile_thread.join();
+    }
+    std::lock_guard<std::mutex> lk(m_compile_mtx);
+    m_queued_or_compiling_keys.clear();
+    m_completed_compiles.clear();
+}
+
+void EffectPipeline::enqueue_compile_internal(
+    const std::string &key, const std::filesystem::path &path, uint32_t width, uint32_t height, bool high_priority)
+{
+    if (key.empty() || path.empty()) return;
+    std::lock_guard<std::mutex> lk(m_compile_mtx);
+    if (m_stop_compiler) return;
+    if (m_queued_or_compiling_keys.find(key) != m_queued_or_compiling_keys.end()) {
+        if (high_priority) {
+            for (auto it = m_compile_queue.begin(); it != m_compile_queue.end(); ++it) {
+                if (it->key == key) {
+                    CompileRequest r = std::move(*it);
+                    r.width = width;
+                    r.height = height;
+                    m_compile_queue.erase(it);
+                    m_compile_queue.push_front(std::move(r));
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    m_queued_or_compiling_keys.insert(key);
+    CompileRequest req{ key, path, width, height, m_generation.load() };
+    if (high_priority) {
+        m_compile_queue.push_front(std::move(req));
+    } else {
+        m_compile_queue.push_back(std::move(req));
+    }
+    m_compile_cv.notify_one();
+}
+
+void EffectPipeline::enqueue_precompile(const std::filesystem::path &path, uint32_t width, uint32_t height, bool high_priority) {
+    if (path.empty()) return;
+    std::string key = normalize_key(gui::to_utf8(path.wstring()));
+    if (m_runtimes.find(key) != m_runtimes.end() || m_failed_compile_keys.find(key) != m_failed_compile_keys.end()) {
+        return;
+    }
+    enqueue_compile_internal(key, path, width, height, high_priority);
+}
+
+void EffectPipeline::drain_completed_compiles() {
+    std::vector<CompileResult> ready;
+    {
+        std::lock_guard<std::mutex> lk(m_compile_mtx);
+        if (m_completed_compiles.empty()) return;
+        ready.swap(m_completed_compiles);
+        for (const auto &r : ready) {
+            m_queued_or_compiling_keys.erase(r.key);
+        }
+    }
+    const uint64_t cur_gen = m_generation.load();
+    for (auto &r : ready) {
+        if (r.generation != cur_gen) continue;
+        if (r.ok && r.runtime) {
+            m_failed_compile_keys.erase(r.key);
+            m_runtimes[r.key] = std::move(r.runtime);
+        } else {
+            m_failed_compile_keys.insert(r.key);
+        }
+    }
+}
+
 void EffectPipeline::remove_runtime(const std::string &effect_key) {
     std::string k = normalize_key(effect_key);
     m_runtimes.erase(k);
     m_failed_compile_keys.erase(k);
 }
 
+std::vector<std::filesystem::path> EffectPipeline::discover_shader_files() {
+    std::vector<std::filesystem::path> discovered;
+    wchar_t exe_buf[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) == 0) return discovered;
+    std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+
+    std::vector<std::filesystem::path> scan_roots;
+    std::filesystem::path d = exe_dir;
+    for (int up = 0; up < 3 && !d.empty(); ++up) {
+        scan_roots.push_back(d / "shaders");
+        scan_roots.push_back(d / "Shaders");
+        scan_roots.push_back(d / "reshade-shaders" / "Shaders");
+        d = d.parent_path();
+    }
+
+    auto is_duplicate_copy_name = [](const std::string &stem) -> bool {
+        if (stem.size() < 4 || stem.back() != ')') return false;
+        size_t lp = stem.rfind(" (");
+        if (lp == std::string::npos) return false;
+        size_t idx = lp + 2;
+        if (idx >= stem.size() - 1) return false;
+        for (size_t k = idx; k < stem.size() - 1; ++k) {
+            if (!std::isdigit(static_cast<unsigned char>(stem[k]))) return false;
+        }
+        return true;
+    };
+
+    std::error_code ec;
+    std::unordered_set<std::string> seen_files;
+    for (const auto &root : scan_roots) {
+        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) continue;
+        for (const auto &entry : std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = normalize_key(entry.path().extension().string());
+            if (ext == ".fx" || ext == ".shader" || ext == ".gdshader" || ext == ".hlsl") {
+                if (is_duplicate_copy_name(entry.path().stem().string())) continue;
+                auto can = std::filesystem::weakly_canonical(entry.path(), ec);
+                std::string key = normalize_key(ec ? entry.path().string() : can.string());
+                if (seen_files.insert(key).second) {
+                    discovered.push_back(entry.path());
+                }
+            }
+        }
+    }
+    std::sort(discovered.begin(), discovered.end(), [](const auto &a, const auto &b) {
+        return a.filename().wstring() < b.filename().wstring();
+    });
+    return discovered;
+}
+
+int EffectPipeline::scan_and_load_shaders(
+    ID3D11Device *device,
+    uint32_t width,
+    uint32_t height,
+    std::vector<ShaderLabEffect> &out_effects)
+{
+    ID3D11Device *dev = device ? device : m_device.Get();
+    if (!dev) return 0;
+
+    wchar_t exe_buf[MAX_PATH] = {};
+    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) == 0) return 0;
+    std::filesystem::path exe_dir = std::filesystem::path(exe_buf).parent_path();
+
+    std::vector<std::filesystem::path> scan_roots;
+    std::filesystem::path d = exe_dir;
+    for (int up = 0; up < 3 && !d.empty(); ++up) {
+        scan_roots.push_back(d / "shaders");
+        scan_roots.push_back(d / "Shaders");
+        scan_roots.push_back(d / "reshade-shaders" / "Shaders");
+        d = d.parent_path();
+    }
+
+    std::error_code ec;
+    std::unordered_map<std::string, size_t> existing_path_to_idx;
+    std::unordered_set<std::string> seen_files;
+    for (size_t i = 0; i < out_effects.size(); ++i) {
+        const auto &fx = out_effects[i];
+        if (!fx.file_path.empty()) {
+            std::filesystem::path p(fx.file_path);
+            auto can = std::filesystem::weakly_canonical(p, ec);
+            std::string full_key = normalize_key(ec ? fx.file_path : can.string());
+            std::string fname_key = normalize_key(p.filename().string());
+            // Built-in stubs without a compiled runtime can be upgraded by disk files
+            if (!has_runtime(make_runtime_key(fx))) {
+                existing_path_to_idx[full_key] = i;
+                if (!fname_key.empty()) existing_path_to_idx[fname_key] = i;
+            } else {
+                seen_files.insert(full_key);
+            }
+        }
+    }
+
+    auto is_duplicate_copy_name = [](const std::string &stem) -> bool {
+        if (stem.size() < 4 || stem.back() != ')') return false;
+        size_t lp = stem.rfind(" (");
+        if (lp == std::string::npos) return false;
+        size_t d = lp + 2;
+        if (d >= stem.size() - 1) return false;
+        for (size_t k = d; k < stem.size() - 1; ++k) {
+            if (!std::isdigit(static_cast<unsigned char>(stem[k]))) return false;
+        }
+        return true;
+    };
+
+    std::vector<std::filesystem::path> discovered;
+    for (const auto &root : scan_roots) {
+        if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) continue;
+        for (const auto &entry : std::filesystem::recursive_directory_iterator(
+                 root, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ext = normalize_key(entry.path().extension().string());
+            if (ext == ".fx" || ext == ".shader" || ext == ".gdshader" || ext == ".hlsl") {
+                if (is_duplicate_copy_name(entry.path().stem().string())) continue;
+                auto can = std::filesystem::weakly_canonical(entry.path(), ec);
+                std::string key = normalize_key(ec ? entry.path().string() : can.string());
+                if (seen_files.insert(key).second) {
+                    discovered.push_back(entry.path());
+                }
+            }
+        }
+    }
+
+    std::sort(discovered.begin(), discovered.end(), [](const auto &a, const auto &b) {
+        return a.filename().wstring() < b.filename().wstring();
+    });
+
+    int loaded = 0;
+    for (const auto &shader_path : discovered) {
+        ShaderLabEffect fx;
+        std::string err;
+        if (load_and_compile_shader(dev, shader_path, width, height, fx, err)) {
+            fx.enabled = false;
+            auto can = std::filesystem::weakly_canonical(shader_path, ec);
+            std::string full_key = normalize_key(ec ? shader_path.string() : can.string());
+            std::string fname_key = normalize_key(shader_path.filename().string());
+            auto it = existing_path_to_idx.find(full_key);
+            if (it == existing_path_to_idx.end()) it = existing_path_to_idx.find(fname_key);
+            if (it != existing_path_to_idx.end() && it->second < out_effects.size()) {
+                fx.enabled = out_effects[it->second].enabled;
+                out_effects[it->second] = std::move(fx);
+                existing_path_to_idx.erase(it);
+            } else {
+                out_effects.push_back(std::move(fx));
+            }
+            ++loaded;
+        } else if (!err.empty()) {
+            std::string msg = "[ShaderLab] Failed to compile " + shader_path.filename().string() + ": " + err + "\n";
+            OutputDebugStringA(msg.c_str());
+            std::fwrite(msg.data(), 1, msg.size(), stderr);
+        }
+    }
+    if (loaded > 0) {
+        shaderlab::ReShadeAddonHost::get().dispatch_reloaded_effects();
+    }
+    return loaded;
+}
+
 void EffectPipeline::clear_external_runtimes() {
+    m_generation.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(m_compile_mtx);
+        m_compile_queue.clear();
+        m_completed_compiles.clear();
+        m_queued_or_compiling_keys.clear();
+    }
     m_runtimes.clear();
+    m_shared_rts.clear();
     m_failed_compile_keys.clear();
+}
+
+ID3D11ShaderResourceView *EffectPipeline::prepare_reshade_depth(
+    ID3D11DeviceContext *context,
+    ID3D11ShaderResourceView *depth_srv,
+    uint32_t width,
+    uint32_t height)
+{
+    if (!depth_srv || !m_device || !context || !m_ps_depth_encode || !m_vs) {
+        return m_dummy_white_srv.Get();
+    }
+    if (m_depth_w != width || m_depth_h != height || !m_reshade_depth_srv || !m_reshade_depth_rtv) {
+        m_reshade_depth_tex.Reset();
+        m_reshade_depth_rtv.Reset();
+        m_reshade_depth_srv.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = width;
+        td.Height = height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_FLOAT;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(m_device->CreateTexture2D(&td, nullptr, &m_reshade_depth_tex))) return depth_srv;
+        if (FAILED(m_device->CreateRenderTargetView(m_reshade_depth_tex.Get(), nullptr, &m_reshade_depth_rtv))) return depth_srv;
+        if (FAILED(m_device->CreateShaderResourceView(m_reshade_depth_tex.Get(), nullptr, &m_reshade_depth_srv))) return depth_srv;
+        m_depth_w = width;
+        m_depth_h = height;
+    }
+
+    ID3D11ShaderResourceView *null_srvs[16] = {};
+    context->PSSetShaderResources(0, 16, null_srvs);
+    D3D11_VIEWPORT vp{};
+    vp.Width = static_cast<float>(width);
+    vp.Height = static_cast<float>(height);
+    vp.MaxDepth = 1.0f;
+    context->RSSetViewports(1, &vp);
+    context->RSSetState(m_raster_state.Get());
+    ID3D11RenderTargetView *rtv = m_reshade_depth_rtv.Get();
+    context->OMSetRenderTargets(1, &rtv, nullptr);
+    context->OMSetBlendState(m_blend_all.Get(), nullptr, 0xFFFFFFFF);
+    context->VSSetShader(m_vs.Get(), nullptr, 0);
+    context->PSSetShader(m_ps_depth_encode.Get(), nullptr, 0);
+    context->PSSetShaderResources(0, 1, &depth_srv);
+    ID3D11SamplerState *smp = m_sampler_linear.Get();
+    context->PSSetSamplers(0, 1, &smp);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->Draw(3, 0);
+    context->PSSetShaderResources(0, 1, null_srvs);
+    return m_reshade_depth_srv.Get();
 }
 
 ID3D11SamplerState *EffectPipeline::select_sampler(int filter_mode, int address_mode) const {
@@ -434,58 +800,77 @@ void EffectPipeline::execute_runtime_effect(
     runtime.ensure_custom_rts(m_device.Get(), width, height);
 
     for (const auto &pass : runtime.passes) {
-        if (!pass.vertex_shader || !pass.pixel_shader) continue;
+        if (!pass.is_compute && (!pass.vertex_shader || !pass.pixel_shader)) continue;
+        if (pass.is_compute && !pass.compute_shader) continue;
 
         ID3D11ShaderResourceView *null_srvs[16] = {};
+        ID3D11UnorderedAccessView *null_uavs[8] = {};
         context->PSSetShaderResources(0, 16, null_srvs);
+        context->CSSetShaderResources(0, 16, null_srvs);
+        context->CSSetUnorderedAccessViews(0, 8, null_uavs, nullptr);
 
         ID3D11RenderTargetView *out_rtvs[8] = {};
         UINT rtv_count = 0;
         uint32_t vp_w = width;
         uint32_t vp_h = height;
+        bool writing_main = false;
 
-        if (!pass.writes_to_main && !pass.output_rt_indices.empty()) {
-            for (int rt_idx : pass.output_rt_indices) {
-                if (rt_idx >= 0 && rt_idx < static_cast<int>(runtime.custom_rts.size()) && rtv_count < 8) {
-                    const auto &rt = runtime.custom_rts[rt_idx];
-                    out_rtvs[rtv_count++] = rt.rtv.Get();
-                    vp_w = rt.cur_width;
-                    vp_h = rt.cur_height;
-                    if (pass.clear_rt && rt.rtv) {
-                        static constexpr float kZero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                        context->ClearRenderTargetView(rt.rtv.Get(), kZero);
+        if (!pass.is_compute) {
+            if (!pass.writes_to_main && !pass.output_rt_indices.empty()) {
+                for (int rt_idx : pass.output_rt_indices) {
+                    if (rt_idx >= 0 && rt_idx < static_cast<int>(runtime.custom_rts.size()) && runtime.custom_rts[rt_idx] && rtv_count < 8) {
+                        const auto &rt = *runtime.custom_rts[rt_idx];
+                        out_rtvs[rtv_count++] = rt.rtv.Get();
+                        vp_w = rt.cur_width;
+                        vp_h = rt.cur_height;
+                        if (pass.clear_rt && rt.rtv) {
+                            static constexpr float kZero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                            context->ClearRenderTargetView(rt.rtv.Get(), kZero);
+                        }
                     }
                 }
             }
-        }
 
-        bool writing_main = (rtv_count == 0);
-        if (writing_main) {
-            ID3D11RenderTargetView *dest_rtv = use_a ? m_rtv_a.Get() : m_rtv_b.Get();
-            // Preserve true alpha when PS omits SV_Target alpha OR when running ReShade FX
-            // that conventionally outputs opaque 1.0 alpha on BackBuffer shaders
-            bool preserve_alpha = !pass.ps_outputs_alpha || (runtime.dialect == shaderlab::ShaderDialect::ReShadeFx);
-            if (preserve_alpha) {
-                blit_passthrough(context, current_srv, dest_rtv, width, height);
-                context->OMSetBlendState(m_blend_rgb_only.Get(), nullptr, 0xFFFFFFFF);
+            writing_main = (rtv_count == 0);
+            if (writing_main) {
+                ID3D11RenderTargetView *dest_rtv = use_a ? m_rtv_a.Get() : m_rtv_b.Get();
+                // Preserve true alpha when PS omits SV_Target alpha OR when running ReShade FX
+                // that conventionally outputs opaque 1.0 alpha on BackBuffer shaders
+                bool preserve_alpha = !pass.ps_outputs_alpha || (runtime.dialect == shaderlab::ShaderDialect::ReShadeFx);
+                if (preserve_alpha) {
+                    blit_passthrough(context, current_srv, dest_rtv, width, height);
+                }
+                if (pass.has_custom_blend && pass.blend_state) {
+                    context->OMSetBlendState(pass.blend_state.Get(), nullptr, 0xFFFFFFFF);
+                } else if (preserve_alpha) {
+                    context->OMSetBlendState(m_blend_rgb_only.Get(), nullptr, 0xFFFFFFFF);
+                } else {
+                    context->OMSetBlendState(m_blend_all.Get(), nullptr, 0xFFFFFFFF);
+                }
+                out_rtvs[0] = dest_rtv;
+                rtv_count = 1;
+                vp_w = width;
+                vp_h = height;
             } else {
-                context->OMSetBlendState(m_blend_all.Get(), nullptr, 0xFFFFFFFF);
+                if (pass.has_custom_blend && pass.blend_state) {
+                    context->OMSetBlendState(pass.blend_state.Get(), nullptr, 0xFFFFFFFF);
+                } else {
+                    context->OMSetBlendState(m_blend_all.Get(), nullptr, 0xFFFFFFFF);
+                }
             }
-            out_rtvs[0] = dest_rtv;
-            rtv_count = 1;
-            vp_w = width;
-            vp_h = height;
-        } else {
-            context->OMSetBlendState(m_blend_all.Get(), nullptr, 0xFFFFFFFF);
-        }
 
-        D3D11_VIEWPORT vp{};
-        vp.Width = static_cast<float>(vp_w);
-        vp.Height = static_cast<float>(vp_h);
-        vp.MaxDepth = 1.0f;
-        context->RSSetViewports(1, &vp);
-        context->RSSetState(m_raster_state.Get());
-        context->OMSetRenderTargets(rtv_count, out_rtvs, nullptr);
+            if (pass.viewport_width > 0) vp_w = pass.viewport_width;
+            if (pass.viewport_height > 0) vp_h = pass.viewport_height;
+            D3D11_VIEWPORT vp{};
+            vp.Width = static_cast<float>(vp_w);
+            vp.Height = static_cast<float>(vp_h);
+            vp.MaxDepth = 1.0f;
+            context->RSSetViewports(1, &vp);
+            context->RSSetState(m_raster_state.Get());
+            context->OMSetRenderTargets(rtv_count, out_rtvs, nullptr);
+        } else {
+            context->OMSetRenderTargets(0, nullptr, nullptr);
+        }
 
         // Pack all reflected cbuffers
         const float time_sec = m_elapsed_timer_ms * 0.001f;
@@ -608,11 +993,21 @@ void EffectPipeline::execute_runtime_effect(
                                 break;
                             }
                             case ShaderLabUniform::Type::Int: {
+                                int iv[4] = {
+                                    u.int_val,
+                                    static_cast<int>(std::llround(u.color_val[1])),
+                                    static_cast<int>(std::llround(u.color_val[2])),
+                                    static_cast<int>(std::llround(u.color_val[3]))
+                                };
+                                int count = std::clamp(u.vec_dim, 1, 4);
                                 if (b.is_int || b.is_uint || b.is_bool) {
-                                    std::memcpy(dst + b.byte_offset, &u.int_val, std::min(avail, sizeof(int)));
+                                    std::memcpy(dst + b.byte_offset, iv, std::min(avail, static_cast<size_t>(count) * sizeof(int)));
                                 } else {
-                                    float f = static_cast<float>(u.int_val);
-                                    write_floats(&f, 1);
+                                    float fv[4] = {
+                                        static_cast<float>(iv[0]), static_cast<float>(iv[1]),
+                                        static_cast<float>(iv[2]), static_cast<float>(iv[3])
+                                    };
+                                    write_floats(fv, static_cast<size_t>(count));
                                 }
                                 break;
                             }
@@ -636,7 +1031,8 @@ void EffectPipeline::execute_runtime_effect(
                                 break;
                             }
                             case ShaderLabUniform::Type::Color3: {
-                                write_floats(u.color_val, 3);
+                                int count = (u.vec_dim >= 2 && u.vec_dim <= 4) ? u.vec_dim : 3;
+                                write_floats(u.color_val, static_cast<size_t>(count));
                                 break;
                             }
                             case ShaderLabUniform::Type::Color4: {
@@ -650,8 +1046,12 @@ void EffectPipeline::execute_runtime_effect(
             }
 
             ID3D11Buffer *buf_ptr = cb.buffer.Get();
-            context->PSSetConstantBuffers(cb.bind_point, 1, &buf_ptr);
-            context->VSSetConstantBuffers(cb.bind_point, 1, &buf_ptr);
+            if (pass.is_compute) {
+                context->CSSetConstantBuffers(cb.bind_point, 1, &buf_ptr);
+            } else {
+                context->PSSetConstantBuffers(cb.bind_point, 1, &buf_ptr);
+                context->VSSetConstantBuffers(cb.bind_point, 1, &buf_ptr);
+            }
         }
 
         // Bind reflected texture slots
@@ -661,25 +1061,64 @@ void EffectPipeline::execute_runtime_effect(
                 srv = depth_srv ? depth_srv : m_dummy_white_srv.Get();
             } else if (ts.kind == shaderlab::ReflectedTextureSlot::SourceKind::CustomRenderTarget &&
                        ts.custom_rt_index >= 0 &&
-                       ts.custom_rt_index < static_cast<int>(runtime.custom_rts.size())) {
-                srv = runtime.custom_rts[ts.custom_rt_index].srv.Get();
+                       ts.custom_rt_index < static_cast<int>(runtime.custom_rts.size()) &&
+                       runtime.custom_rts[ts.custom_rt_index]) {
+                srv = runtime.custom_rts[ts.custom_rt_index]->srv.Get();
             }
-            context->PSSetShaderResources(ts.bind_point, 1, &srv);
+            if (pass.is_compute) {
+                context->CSSetShaderResources(ts.bind_point, 1, &srv);
+            } else {
+                context->PSSetShaderResources(ts.bind_point, 1, &srv);
+            }
         }
 
         // Bind reflected sampler slots
         for (const auto &ss : pass.sampler_slots) {
             ID3D11SamplerState *smp = select_sampler(ss.filter_mode, ss.address_u);
-            context->PSSetSamplers(ss.bind_point, 1, &smp);
+            if (pass.is_compute) {
+                context->CSSetSamplers(ss.bind_point, 1, &smp);
+            } else {
+                context->PSSetSamplers(ss.bind_point, 1, &smp);
+            }
+        }
+
+        if (pass.is_compute) {
+            for (const auto &us : pass.uav_slots) {
+                if (us.custom_rt_index >= 0 && us.custom_rt_index < static_cast<int>(runtime.custom_rts.size()) && runtime.custom_rts[us.custom_rt_index]) {
+                    const auto &rt = *runtime.custom_rts[us.custom_rt_index];
+                    if (us.mip_level < rt.uavs.size() && rt.uavs[us.mip_level]) {
+                        ID3D11UnorderedAccessView *uav = rt.uavs[us.mip_level].Get();
+                        context->CSSetUnorderedAccessViews(us.bind_point, 1, &uav, nullptr);
+                    }
+                }
+            }
+            context->CSSetShader(pass.compute_shader.Get(), nullptr, 0);
+            context->Dispatch(std::max(1u, pass.dispatch_x), std::max(1u, pass.dispatch_y), std::max(1u, pass.dispatch_z));
+            context->CSSetUnorderedAccessViews(0, 8, null_uavs, nullptr);
+            context->CSSetShaderResources(0, 16, null_srvs);
+            context->CSSetShader(nullptr, nullptr, 0);
+            continue;
         }
 
         context->VSSetShader(pass.vertex_shader.Get(), nullptr, 0);
         context->PSSetShader(pass.pixel_shader.Get(), nullptr, 0);
         context->IASetInputLayout(nullptr);
-        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        context->Draw(3, 0);
+        context->IASetPrimitiveTopology(pass.topology);
+        context->Draw(pass.num_vertices, 0);
 
         context->PSSetShaderResources(0, 16, null_srvs);
+        context->OMSetRenderTargets(0, nullptr, nullptr);
+
+        if (!writing_main && pass.generate_mipmaps) {
+            for (int rt_idx : pass.output_rt_indices) {
+                if (rt_idx >= 0 && rt_idx < static_cast<int>(runtime.custom_rts.size()) && runtime.custom_rts[rt_idx]) {
+                    const auto &rt = *runtime.custom_rts[rt_idx];
+                    if (rt.spec.mip_levels > 1 && rt.srv) {
+                        context->GenerateMips(rt.srv.Get());
+                    }
+                }
+            }
+        }
 
         if (writing_main) {
             current_srv = use_a ? m_srv_a.Get() : m_srv_b.Get();
@@ -703,6 +1142,8 @@ ID3D11ShaderResourceView *EffectPipeline::process(
         return input_srv;
     }
 
+    drain_completed_compiles();
+
     m_frame_count++;
     m_elapsed_timer_ms += std::max(0.0f, frametime_sec) * 1000.0f;
 
@@ -718,15 +1159,28 @@ ID3D11ShaderResourceView *EffectPipeline::process(
         return input_srv;
     }
 
+    ID3D11ShaderResourceView *reshade_depth_srv = depth_srv ? prepare_reshade_depth(context, depth_srv, width, height) : nullptr;
     ID3D11ShaderResourceView *current_srv = input_srv;
     bool use_a = true;
+
+    shaderlab::ReShadeAddonHost::get().dispatch_begin_effects(context, nullptr);
 
     for (const auto &eff : effects) {
         if (!eff.enabled) continue;
 
-        // 1) Check dynamic runtime first
+        // 1) Check dynamic runtime first (and recompile if resolution changed so compile-time BUFFER_* constants stay exact)
         std::string rkey = make_runtime_key(eff);
         auto rt_it = m_runtimes.find(rkey);
+        if (rt_it != m_runtimes.end() && rt_it->second &&
+            !eff.file_path.empty() && eff.file_path.rfind("builtin", 0) != 0 &&
+            (rt_it->second->compiled_width != width || rt_it->second->compiled_height != height))
+        {
+            std::error_code ec;
+            std::filesystem::path fpath(eff.file_path);
+            if (std::filesystem::exists(fpath, ec)) {
+                enqueue_compile_internal(rkey, fpath, width, height, true);
+            }
+        }
         if (rt_it == m_runtimes.end() && !eff.file_path.empty() &&
             eff.file_path.rfind("builtin", 0) != 0 &&
             m_failed_compile_keys.find(rkey) == m_failed_compile_keys.end())
@@ -734,16 +1188,9 @@ ID3D11ShaderResourceView *EffectPipeline::process(
             std::error_code ec;
             std::filesystem::path fpath(eff.file_path);
             if (std::filesystem::exists(fpath, ec)) {
-                auto new_rt = std::make_unique<shaderlab::CompiledEffectRuntime>();
-                ShaderLabEffect temp_eff;
-                std::string err;
-                if (shaderlab::UniversalHlslParser::parse_and_compile_shader_file(
-                        m_device.Get(), fpath, width, height, temp_eff, *new_rt, err)) {
-                    rt_it = m_runtimes.emplace(rkey, std::move(new_rt)).first;
-                } else {
-                    m_failed_compile_keys.insert(rkey);
-                }
+                enqueue_compile_internal(rkey, fpath, width, height, true);
             }
+            continue;
         }
 
         if (rt_it != m_runtimes.end() && rt_it->second && rt_it->second->valid) {
@@ -755,7 +1202,7 @@ ID3D11ShaderResourceView *EffectPipeline::process(
                 use_a,
                 width,
                 height,
-                depth_srv,
+                reshade_depth_srv,
                 frametime_sec
             );
             continue;
@@ -827,6 +1274,7 @@ ID3D11ShaderResourceView *EffectPipeline::process(
         use_a = !use_a;
     }
 
+    shaderlab::ReShadeAddonHost::get().dispatch_finish_effects(context, nullptr);
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     return current_srv;
 }

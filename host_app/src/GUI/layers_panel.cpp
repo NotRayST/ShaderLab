@@ -117,8 +117,10 @@ bool render_layers_panel(
 
     const ImGuiStyle &style = ImGui::GetStyle();
 
-    if (!ImGui::BeginChild("##LayersPanel", ImVec2(-1.0f, -1.0f), false)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
+    if (!ImGui::BeginChild("##LayersPanel", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_AlwaysUseWindowPadding)) {
         ImGui::EndChild();
+        ImGui::PopStyleVar();
         gui.register_dom_last_item("layers_panel", "Layers", "panel");
         return false;
     }
@@ -143,6 +145,7 @@ bool render_layers_panel(
 
     ImGui::BeginDisabled(!can_up);
     if (ImGui::Button("Up##layer_up", ImVec2(reorder_btn_w, 0.0f))) {
+        gui.notify_before_edit("Move Layer Up");
         if (stack.move_layer_up(stack.active_index)) changed = true;
     }
     ImGui::EndDisabled();
@@ -151,6 +154,7 @@ bool render_layers_panel(
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_down);
     if (ImGui::Button("Down##layer_dn", ImVec2(reorder_btn_w, 0.0f))) {
+        gui.notify_before_edit("Move Layer Down");
         if (stack.move_layer_down(stack.active_index)) changed = true;
     }
     ImGui::EndDisabled();
@@ -171,6 +175,7 @@ bool render_layers_panel(
             const char *mname = blend_mode_name(static_cast<BlendMode>(m));
             if (ImGui::Selectable(mname, is_sel)) {
                 if (active && static_cast<int>(active->blend_mode) != m) {
+                    gui.notify_before_edit("Change Blend Mode");
                     active->blend_mode = static_cast<BlendMode>(m);
                     changed = true;
                 }
@@ -184,22 +189,30 @@ bool render_layers_panel(
     gui.register_dom_last_item("layers_combo_blend", cur_blend_label, "combo", false, has_active);
 
     ImGui::SameLine();
-    float opacity_pct = has_active ? (active->opacity * 100.0f) : 100.0f;
+    float prev_opacity = has_active ? active->opacity : 1.0f;
+    float opacity_pct = prev_opacity * 100.0f;
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::SliderFloat("##layers_opacity", &opacity_pct, 0.0f, 100.0f, "Op: %.0f%%")) {
         if (active) {
-            active->opacity = std::clamp(opacity_pct / 100.0f, 0.0f, 1.0f);
+            float new_op = std::clamp(opacity_pct / 100.0f, 0.0f, 1.0f);
+            active->opacity = prev_opacity;
+            gui.notify_before_edit("Layer Opacity", "layer_opacity_" + std::to_string(active->id));
+            active->opacity = new_op;
             changed = true;
         }
     }
     gui.register_dom_last_item("layers_slider_opacity", "Layer Opacity", "slider", false, has_active);
 
     // Fill Opacity + Lock toggles row
-    float fill_pct = has_active ? (active->fill_opacity * 100.0f) : 100.0f;
+    float prev_fill = has_active ? active->fill_opacity : 1.0f;
+    float fill_pct = prev_fill * 100.0f;
     ImGui::SetNextItemWidth((std::max)(85.0f, avail_w * 0.42f));
     if (ImGui::SliderFloat("##layers_fill", &fill_pct, 0.0f, 100.0f, "Fill: %.0f%%")) {
         if (active) {
-            active->fill_opacity = std::clamp(fill_pct / 100.0f, 0.0f, 1.0f);
+            float new_fill = std::clamp(fill_pct / 100.0f, 0.0f, 1.0f);
+            active->fill_opacity = prev_fill;
+            gui.notify_before_edit("Layer Fill", "layer_fill_" + std::to_string(active->id));
+            active->fill_opacity = new_fill;
             changed = true;
         }
     }
@@ -212,10 +225,11 @@ bool render_layers_panel(
     auto draw_lock_toggle = [&](const char *btn_label, const char *dom_id, const char *tooltip, bool active_flag, auto on_toggle) {
         ImGui::SameLine(0.0f, 3.0f);
         if (active_flag) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.48f, 0.80f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.30f, 0.56f, 0.88f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
         }
         if (ImGui::SmallButton(btn_label)) {
+            gui.notify_before_edit(tooltip);
             on_toggle();
             changed = true;
         }
@@ -280,6 +294,7 @@ bool render_layers_panel(
             // Visibility Eye icon button (layer_vis_<i>)
             ImGui::SetCursorScreenPos(ImVec2(row_start.x + 4.0f, row_start.y + 3.0f));
             if (ImGui::InvisibleButton("##vis_btn", ImVec2(24.0f, 32.0f))) {
+                gui.notify_before_edit(layer.visible ? "Hide Layer" : "Show Layer");
                 layer.visible = !layer.visible;
                 changed = true;
             }
@@ -315,7 +330,8 @@ bool render_layers_panel(
                 );
                 gui.register_dom_last_item("layer_name_" + std::to_string(i), layer.name, "input", true);
                 if (enter_pressed || ImGui::IsItemDeactivatedAfterEdit()) {
-                    if (s_rename_buf[0] != '\0') {
+                    if (s_rename_buf[0] != '\0' && layer.name != s_rename_buf) {
+                        gui.notify_before_edit("Rename Layer");
                         layer.name = s_rename_buf;
                         changed = true;
                     }
@@ -355,6 +371,9 @@ bool render_layers_panel(
                     if (const ImGuiPayload *payload = ImGui::AcceptDragDropPayload("SHADERLAB_LAYER_IDX")) {
                         if (payload->DataSize == sizeof(int)) {
                             int from_idx = *static_cast<const int *>(payload->Data);
+                            if (from_idx != i) {
+                                gui.notify_before_edit("Reorder Layer");
+                            }
                             if (stack.reorder_layer(from_idx, i)) {
                                 changed = true;
                             }
@@ -400,6 +419,7 @@ bool render_layers_panel(
     float btn_w = (std::max)(36.0f, (toolbar_w - style.ItemSpacing.x * 4.0f) / 5.0f);
 
     if (ImGui::Button("+ New##lbtn_new", ImVec2(btn_w, 0.0f))) {
+        gui.notify_before_edit("New Layer");
         if (stack.add_empty_layer("", device) >= 0) {
             changed = true;
         }
@@ -415,6 +435,7 @@ bool render_layers_panel(
             std::wstring chosen;
             const wchar_t *filter = L"Image Files\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.webp\0All Files\0*.*\0";
             if (open_file_dialog(owner, filter, chosen)) {
+                gui.notify_before_edit("Import Image Layer");
                 if (stack.import_image_layer(chosen, device) >= 0) {
                     changed = true;
                 }
@@ -426,6 +447,7 @@ bool render_layers_panel(
     ImGui::SameLine();
     ImGui::BeginDisabled(!has_active);
     if (ImGui::Button("Dup##lbtn_dup", ImVec2(btn_w, 0.0f))) {
+        gui.notify_before_edit("Duplicate Layer");
         if (stack.duplicate_active_layer(device) >= 0) {
             changed = true;
         }
@@ -438,6 +460,7 @@ bool render_layers_panel(
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_merge);
     if (ImGui::Button("Merge##lbtn_merge", ImVec2(btn_w, 0.0f))) {
+        gui.notify_before_edit("Merge Layer");
         if (stack.merge_down(device, context, compositor)) {
             changed = true;
         }
@@ -449,6 +472,7 @@ bool render_layers_panel(
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_del);
     if (ImGui::Button("Del##lbtn_del", ImVec2(btn_w, 0.0f))) {
+        gui.notify_before_edit("Delete Layer");
         if (stack.delete_active_layer(device)) {
             changed = true;
         }
@@ -457,6 +481,7 @@ bool render_layers_panel(
     gui.register_dom_last_item("layers_btn_del", "Delete Layer", "button", false, can_del);
 
     ImGui::EndChild();
+    ImGui::PopStyleVar();
     gui.register_dom_last_item("layers_panel", "Layers", "panel");
 
     if (changed && callbacks && callbacks->on_layers_changed) {

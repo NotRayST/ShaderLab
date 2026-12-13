@@ -97,7 +97,7 @@ public:
     float get_menu_bar_height() const;
     float get_toolbar_width() const { return 36.0f; }
     float get_tab_bar_height() const { return 30.0f; }
-    float get_context_bar_height() const { return 28.0f; }
+    float get_context_bar_height() const { return 0.0f; }
     // Combined top chrome below the menu bar (Document Tab Bar + Tool Options Context Bar)
     float get_tool_options_height() const { return get_tab_bar_height() + get_context_bar_height(); }
     float get_status_bar_height() const { return 24.0f; }
@@ -155,6 +155,7 @@ public:
     }
     float get_erase_brush_radius() const { return m_erase_radius; }
     bool is_erase_subtract() const { return m_erase_subtract || m_is_right_click_subtract; }
+    void set_shader_scan_status(bool active, int done, int total) { m_shader_scan_active = active; m_shader_scan_done = done; m_shader_scan_total = total; }
 
     // File / Project / Lifecycle / Preferences request flags & pop helpers
     bool pop_open_image_request(std::wstring &out_path) {
@@ -196,6 +197,27 @@ public:
         out_path = m_export_image_path;
         return true;
     }
+
+    struct NewBlankImageRequest {
+        std::string name = "Untitled";
+        uint32_t width = 1920;
+        uint32_t height = 1080;
+        float bg_rgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    };
+
+    void open_new_image_modal() { m_show_new_image_modal = true; }
+    bool pop_new_blank_image_request(NewBlankImageRequest &out) {
+        if (!m_req_new_blank_image) return false;
+        m_req_new_blank_image = false;
+        out = m_new_blank_image_req;
+        return true;
+    }
+    void open_prefs_modal() { m_show_prefs_modal = true; }
+    void request_reload_shaders() { m_req_reload_shaders = true; }
+    void set_tab_line_color(const ImVec4 &c) { m_tab_line_color = c; }
+    std::vector<ShaderLabEffect> &get_effects_mut() { return m_effects; }
+    void request_open_image_dialog() { m_req_open_image_dialog = true; }
+    bool pop_reload_shaders_request() { bool r = m_req_reload_shaders; m_req_reload_shaders = false; return r; }
 
     bool pop_open_prefs_request() {
         const bool req = m_req_open_prefs;
@@ -542,7 +564,26 @@ public:
     bool m_req_force_exit_without_saving = false;
     CheckerboardConfig m_checkerboard{};
 
+    void set_undo_redo_state(bool can_undo, const std::string &undo_label, bool can_redo, const std::string &redo_label) {
+        m_can_undo = can_undo;
+        m_undo_action_label = undo_label;
+        m_can_redo = can_redo;
+        m_redo_action_label = redo_label;
+    }
+    bool can_undo() const { return m_can_undo; }
+    bool can_redo() const { return m_can_redo; }
+    const std::string &get_undo_label() const { return m_undo_action_label; }
+    const std::string &get_redo_label() const { return m_redo_action_label; }
+    void notify_before_edit(const std::string &action, const std::string &coalesce_key = {});
+    void notify_end_edit_gesture();
+    void request_undo();
+    void request_redo();
+
     std::function<void()> on_document_dirty;
+    std::function<void(const std::string &action, const std::string &coalesce_key)> on_before_edit;
+    std::function<void()> on_end_edit_gesture;
+    std::function<void()> on_undo;
+    std::function<void()> on_redo;
     std::function<void()> render_exit_modal_fn;
     std::function<void()> render_layers_panel_fn;
     std::function<void()> render_upscale_tab_fn;
@@ -577,8 +618,8 @@ private:
 
     void screen_to_doc_px(float sx, float sy, float &out_dx, float &out_dy) const;
     int hit_test_crop_handle(float sx, float sy) const;
-    void apply_rotation_delta(float new_angle_deg);
-    void nudge_active_layer(float dx, float dy);
+    void apply_rotation_delta(float new_angle_deg, const std::string &action = "Rotate", const std::string &coalesce_key = {});
+    void nudge_active_layer(float dx, float dy, const std::string &coalesce_key = {});
 
     HWND m_hwnd = nullptr;
     ID3D11Device *m_device = nullptr;
@@ -711,8 +752,26 @@ private:
     std::vector<ShaderLabEffect> m_effects;
     int m_selected_effect_idx = 0;
     char m_search_buffer[128] = {};
+    char m_param_search_buffer[128] = {};
+    bool m_inspector_show_errors = false;
+    bool m_can_undo = false;
+    bool m_can_redo = false;
+    std::string m_undo_action_label;
+    std::string m_redo_action_label;
     bool m_show_about_dialog = false;
     bool m_show_shortcuts_dialog = false;
+    bool m_show_prefs_modal = false;
+    bool m_show_new_image_modal = false;
+    bool m_req_new_blank_image = false;
+    NewBlankImageRequest m_new_blank_image_req{};
+    bool m_req_open_image_dialog = false;
+    bool m_req_reload_shaders = false;
+    bool m_shader_scan_active = false;
+    int m_shader_scan_done = 0;
+    int m_shader_scan_total = 0;
+    bool m_inspector_force_shaders = false;
+    bool m_inspector_force_tool = false;
+    ImVec4 m_tab_line_color = ImVec4(0.267f, 0.267f, 0.267f, 1.0f);
 
     struct CursorHitState {
         float screen_w = 0.0f;

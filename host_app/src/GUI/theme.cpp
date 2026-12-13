@@ -6,12 +6,12 @@ void apply_photoshop_gray_theme() {
     ImGuiStyle &style = ImGui::GetStyle();
 
     style.WindowRounding = 0.0f;
-    style.ChildRounding = 2.0f;
+    style.ChildRounding = 0.0f;
     style.FrameRounding = 2.0f;
-    style.PopupRounding = 2.0f;
+    style.PopupRounding = 0.0f;
     style.ScrollbarRounding = 2.0f;
     style.GrabRounding = 2.0f;
-    style.TabRounding = 2.0f;
+    style.TabRounding = 0.0f;
 
     style.WindowBorderSize = 1.0f;
     style.ChildBorderSize = 1.0f;
@@ -29,7 +29,7 @@ void apply_photoshop_gray_theme() {
     colors[ImGuiCol_Text]                  = ImVec4(0.88f, 0.88f, 0.90f, 1.00f);
     colors[ImGuiCol_TextDisabled]          = ImVec4(0.50f, 0.50f, 0.52f, 1.00f);
     colors[ImGuiCol_WindowBg]              = ImVec4(0.18f, 0.18f, 0.19f, 1.00f);
-    colors[ImGuiCol_ChildBg]               = ImVec4(0.14f, 0.14f, 0.15f, 1.00f);
+    colors[ImGuiCol_ChildBg]               = ImVec4(0.105f, 0.105f, 0.115f, 1.00f);
     colors[ImGuiCol_PopupBg]               = ImVec4(0.20f, 0.20f, 0.22f, 1.00f);
     colors[ImGuiCol_Border]                = ImVec4(0.26f, 0.26f, 0.28f, 1.00f);
     colors[ImGuiCol_BorderShadow]          = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
