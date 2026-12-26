@@ -70,6 +70,7 @@ struct DocumentLayer {
     void set_locked_all(bool locked) { lock_alpha = lock_pixels = lock_position = locked; }
     void reset_gpu() { srv.Reset(); texture.Reset(); gpu_dirty = true; }
     void sync_to_gpu(ID3D11Device *device, ID3D11DeviceContext *context = nullptr);
+    void sync_region_to_gpu(ID3D11Device *device, ID3D11DeviceContext *context, int x, int y, int w, int h);
 };
 
 struct LayerStack {

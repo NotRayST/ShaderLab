@@ -276,6 +276,40 @@ void DocumentLayer::sync_to_gpu(ID3D11Device *device, ID3D11DeviceContext *conte
     gpu_dirty = false;
 }
 
+void DocumentLayer::sync_region_to_gpu(ID3D11Device *device, ID3D11DeviceContext *context, int x, int y, int w, int h) {
+    if (!device || width == 0 || height == 0 || rgba_pixels.size() != static_cast<size_t>(width) * height * 4) {
+        return;
+    }
+    if (!texture || !srv || x <= 0 && y <= 0 && w >= static_cast<int>(width) && h >= static_cast<int>(height)) {
+        sync_to_gpu(device, context);
+        return;
+    }
+    int x0 = std::clamp(x, 0, static_cast<int>(width));
+    int y0 = std::clamp(y, 0, static_cast<int>(height));
+    int x1 = std::clamp(x + w, 0, static_cast<int>(width));
+    int y1 = std::clamp(y + h, 0, static_cast<int>(height));
+    if (x0 >= x1 || y0 >= y1) return;
+
+    ComPtr<ID3D11DeviceContext> imm_ctx;
+    ID3D11DeviceContext *ctx = context;
+    if (!ctx) {
+        device->GetImmediateContext(&imm_ctx);
+        ctx = imm_ctx.Get();
+    }
+    if (!ctx) return;
+
+    D3D11_BOX box{};
+    box.left = static_cast<UINT>(x0);
+    box.top = static_cast<UINT>(y0);
+    box.front = 0;
+    box.right = static_cast<UINT>(x1);
+    box.bottom = static_cast<UINT>(y1);
+    box.back = 1;
+    const uint8_t *src = rgba_pixels.data() + (static_cast<size_t>(y0) * width + static_cast<size_t>(x0)) * 4;
+    ctx->UpdateSubresource(texture.Get(), 0, &box, src, width * 4, 0);
+    gpu_dirty = false;
+}
+
 DocumentLayer *LayerStack::active_layer() {
     if (active_index < 0 || active_index >= static_cast<int>(layers.size())) {
         return nullptr;

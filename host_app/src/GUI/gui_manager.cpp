@@ -1311,6 +1311,25 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
     }
 
     // 5. Continue active Raster Alpha Eraser drag (Feature #12)
+    auto to_layer_local = [](float dx, float dy, const LayerPixelView &pv) -> ImVec2 {
+        const float cx = pv.offset_x + static_cast<float>(pv.width) * 0.5f;
+        const float cy = pv.offset_y + static_cast<float>(pv.height) * 0.5f;
+        float rx = dx - cx;
+        float ry = dy - cy;
+        if (std::abs(pv.rotation_deg) > 1e-4f) {
+            const float rad = -pv.rotation_deg * (3.14159265358979323846f / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            const float tx = rx * c - ry * s;
+            const float ty = rx * s + ry * c;
+            rx = tx;
+            ry = ty;
+        }
+        const float sx = (std::abs(pv.scale_x) > 1e-4f) ? pv.scale_x : 1.0f;
+        const float sy = (std::abs(pv.scale_y) > 1e-4f) ? pv.scale_y : 1.0f;
+        return ImVec2(rx / sx + static_cast<float>(pv.width) * 0.5f,
+                      ry / sy + static_cast<float>(pv.height) * 0.5f);
+    };
     if (self->m_is_raster_erasing) {
         if (!is_mouse_msg) return false;
         if (msg == WM_MOUSEMOVE) {
@@ -1320,7 +1339,19 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 if (pv.rgba_pixels && !pv.lock_pixels && !pv.lock_alpha && !pv.is_text_layer) {
                     float doc_x = 0.0f, doc_y = 0.0f;
                     self->screen_to_doc_px(static_cast<float>(pt.x), static_cast<float>(pt.y), doc_x, doc_y);
-                    const ImVec2 curr_local(doc_x - pv.offset_x, doc_y - pv.offset_y);
+                    const ImVec2 curr_local = to_layer_local(doc_x, doc_y, pv);
+                    if (!self->m_raster_erase_undo_pushed) {
+                        const float rad_px = (std::max)(0.5f, std::clamp(self->m_raster_eraser.brush_size, 1.0f, 500.0f) * 0.5f);
+                        const float min_x = (std::min)(self->m_last_raster_erase_px.x, curr_local.x) - rad_px;
+                        const float max_x = (std::max)(self->m_last_raster_erase_px.x, curr_local.x) + rad_px;
+                        const float min_y = (std::min)(self->m_last_raster_erase_px.y, curr_local.y) - rad_px;
+                        const float max_y = (std::max)(self->m_last_raster_erase_px.y, curr_local.y) + rad_px;
+                        if (max_x >= 0.0f && min_x <= static_cast<float>(pv.width) &&
+                            max_y >= 0.0f && min_y <= static_cast<float>(pv.height)) {
+                            self->notify_before_edit("Raster Erase");
+                            self->m_raster_erase_undo_pushed = true;
+                        }
+                    }
                     RasterEraser::DirtyRect dirty{};
                     self->m_raster_eraser.paint_segment(*pv.rgba_pixels, self->m_last_raster_erase_px, curr_local, &dirty);
                     self->m_last_raster_erase_px = curr_local;
@@ -1512,12 +1543,21 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
             if (ImGui::GetIO().WantTextInput) ImGui::SetWindowFocus(nullptr);
             if (self->on_get_active_layer_pixels) {
                 LayerPixelView pv = self->on_get_active_layer_pixels();
-                if (pv.rgba_pixels && pv.width > 0 && pv.height > 0 &&
-                    !pv.lock_pixels && !pv.lock_alpha && !pv.is_text_layer) {
+                if (pv.lock_pixels || pv.lock_alpha) {
+                    self->set_status_message("Cannot erase: active layer is locked", true, 3.0f);
+                } else if (pv.is_text_layer) {
+                    self->set_status_message("Cannot erase: rasterize text layer first", true, 3.0f);
+                } else if (pv.rgba_pixels && pv.width > 0 && pv.height > 0) {
                     float doc_x = 0.0f, doc_y = 0.0f;
                     self->screen_to_doc_px(static_cast<float>(pt.x), static_cast<float>(pt.y), doc_x, doc_y);
-                    const ImVec2 local_pt(doc_x - pv.offset_x, doc_y - pv.offset_y);
-                    self->notify_before_edit("Raster Erase");
+                    const ImVec2 local_pt = to_layer_local(doc_x, doc_y, pv);
+                    const float rad_px = (std::max)(0.5f, std::clamp(self->m_raster_eraser.brush_size, 1.0f, 500.0f) * 0.5f);
+                    const bool hits_layer = (local_pt.x + rad_px >= 0.0f && local_pt.x - rad_px <= static_cast<float>(pv.width) &&
+                                             local_pt.y + rad_px >= 0.0f && local_pt.y - rad_px <= static_cast<float>(pv.height));
+                    self->m_raster_erase_undo_pushed = hits_layer;
+                    if (hits_layer) {
+                        self->notify_before_edit("Raster Erase");
+                    }
                     self->begin_capture();
                     self->m_is_raster_erasing = true;
                     self->m_last_raster_erase_px = local_pt;
@@ -2119,9 +2159,30 @@ void GuiManager::simulate_canvas_mouse(float x, float y, int act) {
         }
         float doc_x = 0.0f, doc_y = 0.0f;
         screen_to_doc_px(x, y, doc_x, doc_y);
-        const ImVec2 local_pt(doc_x - pv.offset_x, doc_y - pv.offset_y);
+        const float cx = pv.offset_x + static_cast<float>(pv.width) * 0.5f;
+        const float cy = pv.offset_y + static_cast<float>(pv.height) * 0.5f;
+        float rx = doc_x - cx;
+        float ry = doc_y - cy;
+        if (std::abs(pv.rotation_deg) > 1e-4f) {
+            const float rad = -pv.rotation_deg * (3.14159265358979323846f / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            const float tx = rx * c - ry * s;
+            const float ty = rx * s + ry * c;
+            rx = tx;
+            ry = ty;
+        }
+        const float sx = (std::abs(pv.scale_x) > 1e-4f) ? pv.scale_x : 1.0f;
+        const float sy = (std::abs(pv.scale_y) > 1e-4f) ? pv.scale_y : 1.0f;
+        const ImVec2 local_pt(rx / sx + static_cast<float>(pv.width) * 0.5f,
+                              ry / sy + static_cast<float>(pv.height) * 0.5f);
         if (act == 2 || act == 1) {
-            notify_before_edit("Raster Erase");
+            const float rad_px = (std::max)(0.5f, std::clamp(m_raster_eraser.brush_size, 1.0f, 500.0f) * 0.5f);
+            const bool hits_layer = (local_pt.x + rad_px >= 0.0f && local_pt.x - rad_px <= static_cast<float>(pv.width) &&
+                                     local_pt.y + rad_px >= 0.0f && local_pt.y - rad_px <= static_cast<float>(pv.height));
+            if (hits_layer) {
+                notify_before_edit("Raster Erase");
+            }
             m_is_raster_erasing = (act == 2);
             m_last_raster_erase_px = local_pt;
             m_raster_eraser.begin_stroke(*pv.rgba_pixels, pv.width, pv.height);

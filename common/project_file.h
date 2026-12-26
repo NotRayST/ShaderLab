@@ -33,6 +33,28 @@ struct ProjectManifest {
     int active_layer_index = 0;
     ViewportState view;
     DepthState depth;
+    bool flip_horizontal = false;
+    bool flip_vertical = false;
+    bool depth_invert = false;
+    bool master_bypass = false;
+};
+
+struct EraseStageFileEntry {
+    std::wstring img_path;
+    std::wstring sidecar_path;
+};
+
+struct ExtraProjectState {
+    bool flip_horizontal = false;
+    bool flip_vertical = false;
+    bool depth_invert = false;
+    bool master_bypass = false;
+    std::vector<uint8_t> erase_mask;
+    uint32_t erase_mask_w = 0;
+    uint32_t erase_mask_h = 0;
+    std::vector<EraseStageFileEntry> erase_stages;
+    size_t erase_stage_idx = 0;
+    std::wstring erase_base_img;
 };
 
 struct SerializedLayerEntry {
@@ -121,7 +143,8 @@ bool save_project_v2(
     uint32_t canvas_width,
     uint32_t canvas_height,
     int active_layer_index,
-    std::wstring &out_error
+    std::wstring &out_error,
+    const ExtraProjectState *extra_state = nullptr
 );
 
 bool load_project_v2(
@@ -131,7 +154,8 @@ bool load_project_v2(
     std::wstring &out_preset_path,
     ProjectManifest &out_manifest,
     std::vector<SerializedLayerEntry> &out_layers,
-    std::wstring &out_error
+    std::wstring &out_error,
+    ExtraProjectState *out_extra = nullptr
 );
 
 } // namespace project_file

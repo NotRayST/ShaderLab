@@ -574,16 +574,25 @@ bool TextToolEngine::rasterize_text_rgba(
     rt->BeginDraw();
     rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-    ComPtr<OutlineTextRenderer> renderer;
-    renderer.Attach(new OutlineTextRenderer(
-        m_d2d_factory.Get(),
-        rt.Get(),
-        fill_brush.Get(),
-        stroke_brush.Get(),
-        stroke_style.Get(),
-        stroke_pad
-    ));
-    layout->Draw(nullptr, renderer.Get(), pad + extra_left, pad + extra_top);
+    if (stroke_pad <= 0.01f && fill_brush) {
+        rt->DrawTextLayout(
+            D2D1::Point2F(pad + extra_left, pad + extra_top),
+            layout.Get(),
+            fill_brush.Get(),
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        );
+    } else {
+        ComPtr<OutlineTextRenderer> renderer;
+        renderer.Attach(new OutlineTextRenderer(
+            m_d2d_factory.Get(),
+            rt.Get(),
+            fill_brush.Get(),
+            stroke_brush.Get(),
+            stroke_style.Get(),
+            stroke_pad
+        ));
+        layout->Draw(nullptr, renderer.Get(), pad + extra_left, pad + extra_top);
+    }
     hr = rt->EndDraw();
     if (FAILED(hr)) return false;
 

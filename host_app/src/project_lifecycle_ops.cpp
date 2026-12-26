@@ -446,7 +446,8 @@ bool readback_texture_rgba(
 
     D3D11_TEXTURE2D_DESC src_desc = {};
     tex->GetDesc(&src_desc);
-    if (src_desc.Width == 0 || src_desc.Height == 0 || !is_rgba8_format(src_desc.Format)) {
+    const bool is_rgba16f = (src_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (src_desc.Width == 0 || src_desc.Height == 0 || (!is_rgba8_format(src_desc.Format) && !is_rgba16f)) {
         return false;
     }
 
@@ -472,6 +473,31 @@ bool readback_texture_rgba(
         return false;
     }
 
+    auto half_to_u8 = [](uint16_t h) -> uint8_t {
+        uint32_t sign = (h & 0x8000u) << 16;
+        uint32_t exp = (h >> 10) & 0x1Fu;
+        uint32_t mant = h & 0x3FFu;
+        uint32_t fbits = 0;
+        if (exp == 0) {
+            if (mant != 0) {
+                exp = 1;
+                while ((mant & 0x400u) == 0) { mant <<= 1; exp--; }
+                mant &= 0x3FFu;
+                fbits = sign | ((exp + 112u) << 23) | (mant << 13);
+            } else {
+                fbits = sign;
+            }
+        } else if (exp == 31) {
+            fbits = sign | 0x7F800000u | (mant << 13);
+        } else {
+            fbits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        std::memcpy(&f, &fbits, sizeof(f));
+        if (!std::isfinite(f)) f = 0.0f;
+        return static_cast<uint8_t>(std::clamp(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+    };
+
     const bool bgra = is_bgra_format(src_desc.Format);
     const uint32_t w = src_desc.Width;
     const uint32_t h = src_desc.Height;
@@ -481,6 +507,16 @@ bool readback_texture_rgba(
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t *row_src = src_base + static_cast<size_t>(y) * mapped.RowPitch;
         uint8_t *row_dst = out_rgba.data() + static_cast<size_t>(y) * w * 4U;
+        if (is_rgba16f) {
+            const uint16_t *hrow = reinterpret_cast<const uint16_t *>(row_src);
+            for (uint32_t x = 0; x < w; ++x) {
+                row_dst[x * 4 + 0] = half_to_u8(hrow[x * 4 + 0]);
+                row_dst[x * 4 + 1] = half_to_u8(hrow[x * 4 + 1]);
+                row_dst[x * 4 + 2] = half_to_u8(hrow[x * 4 + 2]);
+                row_dst[x * 4 + 3] = force_opaque_alpha ? 255 : half_to_u8(hrow[x * 4 + 3]);
+            }
+            continue;
+        }
         for (uint32_t x = 0; x < w; ++x) {
             const uint8_t c0 = row_src[x * 4 + 0];
             const uint8_t c1 = row_src[x * 4 + 1];
@@ -650,7 +686,8 @@ bool execute_save_project_archive(
     uint32_t canvas_height,
     int active_layer_index,
     const std::wstring &default_stem,
-    std::wstring &out_error
+    std::wstring &out_error,
+    const project_file::ExtraProjectState *extra_state
 ) {
     out_error.clear();
 
@@ -680,7 +717,8 @@ bool execute_save_project_archive(
         canvas_width,
         canvas_height,
         active_layer_index,
-        out_error
+        out_error,
+        extra_state
     );
 
     if (ok) {

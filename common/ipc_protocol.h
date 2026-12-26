@@ -103,6 +103,7 @@ static constexpr uint32_t IPC_ERR_FILE_NOT_FOUND   = 5;
 static constexpr uint32_t IPC_ERR_UNSUPPORTED_FMT  = 6;
 static constexpr uint32_t IPC_ERR_IMAGE_TOO_LARGE  = 7;
 static constexpr uint32_t IPC_ERR_TIMEOUT          = 8;
+static constexpr uint32_t IPC_ERR_CANCELLED        = 9;
 
 // export flags (bitfield)
 static constexpr uint32_t EXPORT_FLAG_UNSYNCED        = (1 << 0); // bit0: present unsynced (sync_interval 0) during export

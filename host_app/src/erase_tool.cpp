@@ -1,4 +1,5 @@
 #include "erase_tool.h"
+#include "model_store.h"
 #include "depth_manager.h"
 #include "../../common/depth_file.h"
 #include "../../common/str_utils.h"
@@ -542,10 +543,15 @@ std::wstring EraseTool::find_lama_script_path() const {
 
 std::wstring EraseTool::find_lama_model_path() const {
     std::lock_guard<std::mutex> lock(m_cache_mutex);
-    if (!m_cached_model.empty() && fs::exists(m_cached_model)) return m_cached_model;
+    std::error_code ec;
+    if (!m_cached_model.empty() && fs::exists(m_cached_model, ec) && !ec) return m_cached_model;
+    fs::path unified = model_store::get_models_dir() / L"big-lama.pt";
+    if (fs::exists(unified, ec) && !ec && fs::file_size(unified, ec) >= model_store::kMinSizeBigLama && !ec) {
+        return m_cached_model = unified.wstring();
+    }
     auto p = find_in_paths(get_base_dirs(), {
         L"common/big-lama.pt", L"tools/lama/big-lama.pt", L"big-lama.pt", L"test/common/big-lama.pt"
-    }, 20000000);
+    }, model_store::kMinSizeBigLama);
     return m_cached_model = p.wstring();
 }
 
@@ -620,7 +626,7 @@ bool EraseTool::trigger_model_download() {
     }
 
     m_download_thread = std::thread([this]() {
-        fs::path dest = get_base_dirs().empty() ? fs::current_path() / "common" : get_base_dirs()[0] / "common";
+        fs::path dest = model_store::get_models_dir();
         std::error_code dir_ec;
         fs::create_directories(dest, dir_ec);
         fs::path tmp = dest / "big-lama.pt.tmp", target = dest / "big-lama.pt";
@@ -638,7 +644,12 @@ bool EraseTool::trigger_model_download() {
             std::error_code ec;
             fs::remove(tmp, ec);
             if (SUCCEEDED(URLDownloadToFileW(nullptr, u, tmp.wstring().c_str(), 0, cb)) &&
-                fs::exists(tmp, ec) && !ec && fs::file_size(tmp, ec) >= 100000000ULL && !ec) {
+                fs::exists(tmp, ec) && !ec && fs::file_size(tmp, ec) >= model_store::kMinSizeBigLama && !ec) {
+                if (!model_store::verify_file_sha256(tmp, model_store::kSha256BigLama)) {
+                    log(2, "SHA-256 verification failed for big-lama.pt; trying next mirror...");
+                    fs::remove(tmp, ec);
+                    continue;
+                }
                 fs::rename(tmp, target, ec);
                 if (!ec && fs::exists(target, ec) && !ec) {
                     downloaded = true;

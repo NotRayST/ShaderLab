@@ -39,6 +39,9 @@ struct LayerPixelView {
     uint32_t height = 0;
     float offset_x = 0.0f;
     float offset_y = 0.0f;
+    float rotation_deg = 0.0f;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
     bool lock_alpha = false;
     bool lock_pixels = false;
     bool is_text_layer = false;
@@ -732,6 +735,7 @@ private:
     // Raster Alpha Eraser state (Feature #12)
     RasterEraser m_raster_eraser{};
     bool m_is_raster_erasing = false;
+    bool m_raster_erase_undo_pushed = false;
     ImVec2 m_last_raster_erase_px = { -1.0f, -1.0f };
 
     // Crop Tool state (Feature #13)

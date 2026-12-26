@@ -715,7 +715,8 @@ bool render_preferences_tab(
     ID3D11Device *device,
     AppPreferences &prefs,
     UiDomRegistry *dom,
-    const std::function<void()> &on_changed
+    const std::function<void()> &on_changed,
+    const std::function<void(const std::string &)> &on_save_error
 ) {
     bool modified = false;
     bool theme_modified = false;
@@ -892,7 +893,9 @@ bool render_preferences_tab(
     const float half_w = std::max(60.0f, (avail_w - st.ItemSpacing.x) * 0.5f);
 
     if (ImGui::Button("Save Preferences", ImVec2(half_w, 0.0f))) {
-        save_preferences_json(prefs);
+        if (!save_preferences_json(prefs) && on_save_error) {
+            on_save_error("Failed to save preferences file");
+        }
         modified = true;
     }
     register_dom(dom, "prefs_btn_save", "Save Preferences", "button");
@@ -911,7 +914,9 @@ bool render_preferences_tab(
         prefs.checker_size = 16.0f;
         set_color4(prefs.checker_col_a, 0.80f, 0.80f, 0.80f, 1.0f);
         set_color4(prefs.checker_col_b, 0.55f, 0.55f, 0.55f, 1.0f);
-        save_preferences_json(prefs);
+        if (!save_preferences_json(prefs) && on_save_error) {
+            on_save_error("Failed to save reset preferences");
+        }
         theme_modified = true;
         modified = true;
     }

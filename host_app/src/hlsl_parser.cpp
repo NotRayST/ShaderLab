@@ -3017,7 +3017,10 @@ bool parse_unity_shader_program(
                 parse_float_list(def_expr, vals, 4, nvals);
 
                 std::string hlsl_t = "float";
-                if (ptype_low.rfind("range", 0) == 0) {
+                if (is_toggle) {
+                    u.type = gui::ShaderLabUniform::Type::Bool;
+                    u.bool_val = u.default_bool = (nvals > 0 && vals[0] > 0.5f);
+                } else if (ptype_low.rfind("range", 0) == 0) {
                     u.type = gui::ShaderLabUniform::Type::Float;
                     size_t rlp = ptype.find('(');
                     size_t rrp = ptype.find(')');
@@ -3042,9 +3045,6 @@ bool parse_unity_shader_program(
                         u.color_val[k] = u.default_color[k] = (k < nvals) ? vals[k] : 1.0f;
                     }
                     hlsl_t = "float4";
-                } else if (is_toggle) {
-                    u.type = gui::ShaderLabUniform::Type::Bool;
-                    u.bool_val = u.default_bool = (nvals > 0 && vals[0] > 0.5f);
                 } else {
                     u.type = gui::ShaderLabUniform::Type::Float;
                     u.min_val = 0.0f;
@@ -3078,6 +3078,10 @@ bool parse_unity_shader_program(
     if (blk_start == std::string::npos || blk_end == std::string::npos) {
         warnings.push_back("Unity .shader missing CGPROGRAM/HLSLPROGRAM block.");
         return false;
+    }
+    if (cleaned.find("CGPROGRAM", blk_end) != std::string::npos ||
+        cleaned.find("HLSLPROGRAM", blk_end) != std::string::npos) {
+        warnings.push_back("Unity .shader contains multiple passes; only the first pass is active.");
     }
 
     std::string raw_cg = cleaned.substr(blk_start + hdr_len, blk_end - (blk_start + hdr_len));
@@ -3144,6 +3148,9 @@ float Luminance(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
 
     // Handle `sampler2D` and duplicate built-in Texture2D/SamplerState declarations cleanly
     std::string cg_body = filtered_cg.str();
+    std::unordered_map<std::string, std::string> unity_tex_samplers;
+    unity_tex_samplers["_MainTex"] = "sampler_MainTex";
+    unity_tex_samplers["_CameraDepthTexture"] = "sampler_CameraDepthTexture";
     std::string rewritten_cg;
     {
         auto is_builtin_tex_or_smp = [](const std::string &sym) -> bool {
@@ -3185,6 +3192,9 @@ float Luminance(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
                     if (macro_arg.empty()) macro_arg = extract_macro_arg(stmt, "SAMPLER");
                     if (macro_arg.empty()) macro_arg = extract_macro_arg(stmt, "UNITY_DECLARE_TEX2D");
                     if (!macro_arg.empty()) {
+                        if (macro_arg.rfind("sampler", 0) == 0 && macro_arg.size() > 7) {
+                            unity_tex_samplers[macro_arg.substr(7)] = macro_arg;
+                        }
                         if (is_builtin_tex_or_smp(macro_arg)) {
                             handled_any = true;
                             continue;
@@ -3208,11 +3218,22 @@ float Luminance(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
                     if ((kw == "sampler2D" || kw == "sampler2D_float") && stmt.find('(') == std::string::npos && !rest_sym.empty()) {
                         handled_any = true;
                         if (!is_builtin_tex_or_smp(rest_sym)) {
-                            rebuilt_ln += "Texture2D " + rest_sym + "; SamplerState sampler" + rest_sym + "; ";
+                            std::string smp_name = "sampler" + rest_sym;
+                            unity_tex_samplers[rest_sym] = smp_name;
+                            rebuilt_ln += "Texture2D " + rest_sym + "; SamplerState " + smp_name + "; ";
                         }
                         continue;
                     }
-                    if ((kw == "Texture2D" || kw == "SamplerState") && stmt.find('(') == std::string::npos &&
+                    if (kw == "SamplerState" && stmt.find('(') == std::string::npos && !rest_sym.empty()) {
+                        if (rest_sym.rfind("sampler", 0) == 0 && rest_sym.size() > 7) {
+                            unity_tex_samplers[rest_sym.substr(7)] = rest_sym;
+                        }
+                        if (is_builtin_tex_or_smp(rest_sym)) {
+                            handled_any = true;
+                            continue;
+                        }
+                    }
+                    if (kw == "Texture2D" && stmt.find('(') == std::string::npos &&
                         is_builtin_tex_or_smp(rest_sym)) {
                         handled_any = true;
                         continue;
@@ -3259,7 +3280,7 @@ float Luminance(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
         final_hlsl << "struct v2f {\n    float4 pos : SV_Position;\n    float2 uv : TEXCOORD0;\n};\n";
     }
 
-    // Rewrite tex2D(_MainTex, uv) -> _MainTex.Sample(sampler_MainTex, uv)
+    // Rewrite tex2D(_MainTex, uv) -> _MainTex.Sample(mappedSampler, uv)
     {
         std::string out_t;
         size_t i = 0;
@@ -3272,7 +3293,9 @@ float Luminance(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
                         auto args = split_top_level_args(rewritten_cg.substr(lp + 1, rp - lp - 1));
                         if (args.size() >= 2) {
                             std::string tname = trim_copy(args[0]);
-                            out_t += "(" + tname + ".Sample(sampler" + tname + ", (" + args[1] + ")))";
+                            auto sit = unity_tex_samplers.find(tname);
+                            std::string sname = (sit != unity_tex_samplers.end()) ? sit->second : ("sampler" + tname);
+                            out_t += "(" + tname + ".Sample(" + sname + ", (" + args[1] + ")))";
                             i = rp + 1;
                             continue;
                         }
