@@ -422,9 +422,10 @@ void EffectPipeline::start_compiler_thread() {
             std::string err;
             bool ok = false;
             if (m_device) {
+                // Do not share live GPU m_shared_rts across compiler & render threads.
                 ok = shaderlab::UniversalHlslParser::parse_and_compile_shader_file(
                     m_device.Get(), req.path, req.width > 0 ? req.width : 1280u, req.height > 0 ? req.height : 720u,
-                    temp_eff, *rt, err, &m_shared_rts);
+                    temp_eff, *rt, err, nullptr);
             }
             CompileResult res;
             res.key = req.key;

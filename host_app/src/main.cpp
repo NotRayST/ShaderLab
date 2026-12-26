@@ -1397,7 +1397,9 @@ static int run_app(int argc, wchar_t **argv) {
                 sh.width = doc.image.depth_width;
                 sh.height = doc.image.depth_height;
                 sh.encoding = 0; // R32F lossless
-                sh.far_plane = doc.image.far_plane > 0.0f ? doc.image.far_plane : 1000.0f;
+                sh.far_plane_used = doc.image.far_plane > 0.0f ? doc.image.far_plane : 1000.0f;
+                sh.flags = depth_file::kSidecarFlagValid;
+                sh.raw_byte_size = static_cast<uint32_t>(doc.image.depth_pixels.size() * sizeof(float));
                 std::string d_err;
                 if (depth_file::write_sidecar(wide_to_utf8(temp_depth_sidecar.wstring()), sh, doc.image.depth_pixels.data(), doc.image.depth_pixels.size(), d_err)) {
                     ds.depth_sidecar_path = temp_depth_sidecar.wstring();
