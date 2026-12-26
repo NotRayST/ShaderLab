@@ -1393,12 +1393,12 @@ static int run_app(int argc, wchar_t **argv) {
                 std::error_code dec;
                 fs::create_directories(ws_dir, dec);
                 temp_depth_sidecar = ws_dir / (L"save_depth_" + std::to_wstring(doc.id) + L".sldepth");
-                depth_file::SidecarDepthHeader sh = {};
+                SidecarDepthHeader sh = {};
                 sh.width = doc.image.depth_width;
                 sh.height = doc.image.depth_height;
                 sh.encoding = 0; // R32F lossless
                 sh.far_plane_used = doc.image.far_plane > 0.0f ? doc.image.far_plane : 1000.0f;
-                sh.flags = depth_file::kSidecarFlagValid;
+                sh.flags = kSidecarFlagValid;
                 sh.raw_byte_size = static_cast<uint32_t>(doc.image.depth_pixels.size() * sizeof(float));
                 std::string d_err;
                 if (depth_file::write_sidecar(wide_to_utf8(temp_depth_sidecar.wstring()), sh, doc.image.depth_pixels.data(), doc.image.depth_pixels.size(), d_err)) {
@@ -1490,6 +1490,7 @@ static int run_app(int argc, wchar_t **argv) {
                 err)) {
             if (!err.empty()) {
                 set_host_status(control_block, L"Save failed: " + err);
+                custom_ui.set_status_message("Save failed: " + wide_to_utf8(err), true);
             }
             return false;
         }
@@ -2881,19 +2882,73 @@ static int run_app(int argc, wchar_t **argv) {
 
             std::wstring attach_path;
             if (custom_ui.pop_attach_depth_request(attach_path)) {
-                LoadedImage depth_img;
-                if (ImageLoader::load_from_file(gfx.get_device(), attach_path.c_str(), depth_img)) {
-                    active_image.has_depth = true;
-                    active_image.depth_srv = depth_img.srv;
-                    active_image.depth_texture = depth_img.texture;
-                    active_image.depth_width = depth_img.width;
-                    active_image.depth_height = depth_img.height;
-                    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
-                        app_documents[active_doc_idx].image = active_image;
+                SidecarDepthHeader sh = {};
+                std::vector<float> depth_floats;
+                std::string d_err;
+                bool ok = false;
+                if (depth_file::read_sidecar(wide_to_utf8(attach_path), sh, depth_floats, d_err) &&
+                    sh.width > 0 && sh.height > 0 &&
+                    depth_floats.size() == static_cast<size_t>(sh.width) * static_cast<size_t>(sh.height)) {
+                    bool is_flat = false;
+                    float min_d = 0.0f, max_d = 1.0f;
+                    depth_file::sanitize_and_analyze(depth_floats.data(), depth_floats.size(), is_flat, min_d, max_d);
+                    D3D11_TEXTURE2D_DESC dtd = {};
+                    dtd.Width = sh.width;
+                    dtd.Height = sh.height;
+                    dtd.MipLevels = 1;
+                    dtd.ArraySize = 1;
+                    dtd.Format = DXGI_FORMAT_R32_FLOAT;
+                    dtd.SampleDesc.Count = 1;
+                    dtd.Usage = D3D11_USAGE_IMMUTABLE;
+                    dtd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    D3D11_SUBRESOURCE_DATA init = {};
+                    init.pSysMem = depth_floats.data();
+                    init.SysMemPitch = sh.width * sizeof(float);
+                    ComPtr<ID3D11Texture2D> dtex;
+                    ComPtr<ID3D11ShaderResourceView> dsrv;
+                    if (SUCCEEDED(gfx.get_device()->CreateTexture2D(&dtd, &init, &dtex)) && dtex &&
+                        SUCCEEDED(gfx.get_device()->CreateShaderResourceView(dtex.Get(), nullptr, &dsrv)) && dsrv) {
+                        active_image.has_depth = true;
+                        active_image.is_flat = is_flat;
+                        active_image.depth_texture = dtex;
+                        active_image.depth_srv = dsrv;
+                        active_image.depth_width = sh.width;
+                        active_image.depth_height = sh.height;
+                        active_image.depth_pixels = std::move(depth_floats);
+                        active_image.far_plane = (sh.far_plane_used > 0.0f) ? sh.far_plane_used : active_image.far_plane;
+                        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                            app_documents[active_doc_idx].image = active_image;
+                            app_documents[active_doc_idx].is_dirty = true;
+                        }
+                        sync_depth_to_ipc();
+                        custom_ui.set_depth_status(true, sh.width, sh.height, active_image.far_plane);
+                        custom_ui.set_status_message("Attached depth: " + wide_to_utf8(fs::path(attach_path).filename().wstring()), false);
+                        sync_tabs_to_ui();
+                        ok = true;
                     }
-                    sync_depth_to_ipc();
-                    custom_ui.set_depth_status(true, depth_img.width, depth_img.height, active_image.far_plane);
-                    sync_tabs_to_ui();
+                } else {
+                    LoadedImage depth_img;
+                    if (ImageLoader::load_from_file(gfx.get_device(), attach_path.c_str(), depth_img)) {
+                        active_image.has_depth = true;
+                        active_image.depth_srv = depth_img.srv;
+                        active_image.depth_texture = depth_img.texture;
+                        active_image.depth_width = depth_img.width;
+                        active_image.depth_height = depth_img.height;
+                        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                            app_documents[active_doc_idx].image = active_image;
+                            app_documents[active_doc_idx].is_dirty = true;
+                        }
+                        sync_depth_to_ipc();
+                        custom_ui.set_depth_status(true, depth_img.width, depth_img.height, active_image.far_plane);
+                        custom_ui.set_status_message("Attached depth image: " + wide_to_utf8(fs::path(attach_path).filename().wstring()), false);
+                        sync_tabs_to_ui();
+                        ok = true;
+                    }
+                }
+                if (!ok) {
+                    std::string err_msg = d_err.empty() ? "Failed to attach depth file" : ("Failed to attach depth: " + d_err);
+                    custom_ui.set_status_message(err_msg, true);
+                    set_host_status(control_block, utf8_to_wide(err_msg));
                 }
             }
 
@@ -3699,7 +3754,8 @@ static int run_app(int argc, wchar_t **argv) {
                     viewable_h,
                     static_cast<float>(active_image.width),
                     static_cast<float>(active_image.height),
-                    active_image.far_plane
+                    active_image.far_plane,
+                    custom_ui.is_depth_invert()
                 );
             } else if (active_image.srv) {
                 ID3D11ShaderResourceView *comp_srv = active_image.srv.Get();
@@ -3868,13 +3924,23 @@ static int run_app(int argc, wchar_t **argv) {
                 }
             }
 
+            float display_zoom = viewport.get_transform().zoom;
+            if (active_image.width > 0 && active_image.height > 0) {
+                float view_w = (std::max)(1.0f, static_cast<float>(gfx.get_render_width()) - custom_ui.get_toolbar_width() - custom_ui.get_left_panel_width(gfx.get_render_width()) - custom_ui.get_right_panel_width(gfx.get_render_width()));
+                float view_h = (std::max)(1.0f, static_cast<float>(gfx.get_render_height()) - custom_ui.get_menu_bar_height() - custom_ui.get_tab_bar_height() - custom_ui.get_status_bar_height());
+                float rad = viewport.get_transform().angle * (3.14159265358979323846f / 180.0f);
+                float rot_w = (std::max)(1.0f, std::fabs(std::cos(rad) * active_image.width) + std::fabs(std::sin(rad) * active_image.height));
+                float rot_h = (std::max)(1.0f, std::fabs(std::sin(rad) * active_image.width) + std::fabs(std::cos(rad) * active_image.height));
+                float fit_scale = (std::min)(view_w / rot_w, view_h / rot_h);
+                display_zoom = viewport.get_transform().zoom * fit_scale;
+            }
             custom_ui.begin_frame();
             custom_ui.render(
                 gfx.get_render_width(),
                 gfx.get_render_height(),
                 active_image.width,
                 active_image.height,
-                viewport.get_transform().zoom,
+                display_zoom,
                 viewport.get_transform().pan_x,
                 viewport.get_transform().pan_y
             );

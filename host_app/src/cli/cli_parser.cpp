@@ -25,12 +25,7 @@ static std::wstring clean_quotes(std::wstring str) {
 
 static std::wstring consume_path_arg(int &idx, int argc, wchar_t **argv) {
     if (idx + 1 >= argc) return {};
-    std::wstring result = clean_quotes(argv[++idx]);
-
-    while (idx + 1 < argc && argv[idx + 1][0] != L'-') {
-        result += L" " + clean_quotes(argv[++idx]);
-    }
-    return result;
+    return clean_quotes(argv[++idx]);
 }
 
 bool CliParser::is_cli_invocation(int argc, wchar_t **argv) {

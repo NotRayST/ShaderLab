@@ -96,6 +96,7 @@ float4 blit_depth_ps(VSOutput input) : SV_TARGET {
 
     if (g_XformA.w < 0.5f) {
         float z = g_Texture.Sample(g_PointSampler, input.UV).r;
+        if (g_XformD.w > 0.5f) z = 1.0f - z;
         float d = (z * F) / (1.0f + z * (F - 1.0f));
         if (is_preview) {
             float z_reshade = d / (C - d * (C - 1.0f));
@@ -129,6 +130,7 @@ float4 blit_depth_ps(VSOutput input) : SV_TARGET {
     }
 
     float z = (g_XformC.z > 0.5f) ? g_Texture.Sample(g_LinearSampler, uv).r : g_Texture.Sample(g_PointSampler, uv).r;
+    if (g_XformD.w > 0.5f) z = 1.0f - z;
     float d = (z * F) / (1.0f + z * (F - 1.0f));
     if (is_preview) {
         float z_reshade = d / (C - d * (C - 1.0f));
@@ -470,7 +472,8 @@ void BlitRenderer::render_depth_transformed(
     float img_w,
     float img_h,
     float far_plane,
-    bool is_preview
+    bool is_preview,
+    bool invert_depth
 ) {
     if (!context || !m_vs || !m_depth_ps || !depth_srv || !m_cbuffer) return;
 
@@ -513,6 +516,7 @@ void BlitRenderer::render_depth_transformed(
         cb->xform_c[3] = (far_plane > 0.0f) ? far_plane : 1000.0f;
 
         cb->xform_d[0] = is_preview ? 1.0f : 0.0f;
+        cb->xform_d[3] = invert_depth ? 1.0f : 0.0f;
 
         context->Unmap(m_cbuffer.Get(), 0);
     }
@@ -545,8 +549,9 @@ void BlitRenderer::render_depth_preview(
     float canvas_h,
     float img_w,
     float img_h,
-    float far_plane
+    float far_plane,
+    bool invert_depth
 ) {
     // renders depth preview matching reshade DisplayDepth.fx linearization
-    render_depth_transformed(context, depth_srv, xform, canvas_w, canvas_h, img_w, img_h, far_plane, true);
+    render_depth_transformed(context, depth_srv, xform, canvas_w, canvas_h, img_w, img_h, far_plane, true, invert_depth);
 }

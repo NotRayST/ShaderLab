@@ -91,7 +91,7 @@ static bool connect_to_host(IpcConnection &conn) {
         return false;
     }
 
-    if (conn.block->magic != kIpcMagic) {
+    if (conn.block->magic != kIpcMagic || conn.block->version != kIpcVersion) {
         UnmapViewOfFile(conn.block);
         CloseHandle(conn.hMap);
         conn.block = nullptr;
@@ -402,6 +402,10 @@ int CliCtl::execute(const CliOptions &opts) {
         else if (act_name == "fine" || act_name == "fine-tune") act = IpcAction::FineTune;
         else if (act_name == "save-project" || act_name == "save_project" || act_name == "save") act = IpcAction::SaveProject;
         else if (act_name == "save-as" || act_name == "save_as" || act_name == "save-project-as") act = IpcAction::SaveProjectAs;
+        else {
+            std::cerr << "Error: Unknown action \"" << act_name << "\".\n";
+            return 1;
+        }
 
         float vals[4] = { static_cast<float>(act), 0.0f, 0.0f, 0.0f };
         bool ok = dispatch_mailbox_command(b, IpcCmd::TriggerAction, nullptr, vals, nullptr, 2000);
@@ -475,7 +479,7 @@ int CliCtl::execute(const CliOptions &opts) {
         if (opts.json_output) {
             std::cout << "{\n  \"success\": " << (ok ? "true" : "false") << ",\n  \"depth_peek\": " << (val > 0.5f ? "true" : "false") << "\n}\n";
         } else {
-            std::cout << "[SUCCESS] Depth peek set to: " << (val > 0.5f ? "ON" : "OFF") << "\n";
+            std::cout << (ok ? "[SUCCESS] " : "[FAILED] ") << "Depth peek set to: " << (val > 0.5f ? "ON" : "OFF") << "\n";
         }
         return ok ? 0 : 1;
     }
@@ -511,7 +515,7 @@ int CliCtl::execute(const CliOptions &opts) {
         if (opts.json_output) {
             std::cout << "{\n  \"success\": " << (ok ? "true" : "false") << ",\n  \"effects_enabled\": " << (val > 0.5f ? "true" : "false") << "\n}\n";
         } else {
-            std::cout << "[SUCCESS] ReShade effects set to: " << (val > 0.5f ? "ON" : "OFF") << "\n";
+            std::cout << (ok ? "[SUCCESS] " : "[FAILED] ") << "ReShade effects set to: " << (val > 0.5f ? "ON" : "OFF") << "\n";
         }
         return ok ? 0 : 1;
     }
@@ -536,7 +540,7 @@ int CliCtl::execute(const CliOptions &opts) {
         if (opts.json_output) {
             std::cout << "{\n  \"success\": " << (ok ? "true" : "false") << ",\n  \"overlay_open\": " << (val > 0.5f ? "true" : "false") << "\n}\n";
         } else {
-            std::cout << "[SUCCESS] ReShade overlay toggled: " << (val > 0.5f ? "OPEN" : "CLOSED") << "\n";
+            std::cout << (ok ? "[SUCCESS] " : "[FAILED] ") << "ReShade overlay toggled: " << (val > 0.5f ? "OPEN" : "CLOSED") << "\n";
         }
         return ok ? 0 : 1;
     }
