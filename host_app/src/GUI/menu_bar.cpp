@@ -2,6 +2,7 @@
 #include "gui_manager.h"
 #include "theme.h"
 #include "../erase_tool.h"
+#include "../reshade_addon_host.h"
 #include <filesystem>
 #include <imgui.h>
 
@@ -237,6 +238,91 @@ void render_menu_bar(GuiManager &gui) {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Toggle Side Panels", "Tab", &gui.m_hide_panels)) {}
+            ImGui::EndMenu();
+        }
+
+        if (ImGui::BeginMenu("Extensions")) {
+            auto &addon_host = shaderlab::ReShadeAddonHost::get();
+            if (ImGui::MenuItem("Add Extension...")) {
+                std::wstring path;
+                if (open_file_dialog(
+                        gui.m_hwnd,
+                        L"ReShade Addons (*.addon;*.addon64;*.dll)\0*.addon;*.addon64;*.dll\0All Files (*.*)\0*.*\0",
+                        path)) {
+                    std::filesystem::path src_path(path);
+                    std::filesystem::path load_path = src_path;
+                    wchar_t exe_buf[MAX_PATH] = {};
+                    if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+                        std::error_code ec;
+                        const std::filesystem::path addons_dir = std::filesystem::path(exe_buf).parent_path() / "addons";
+                        std::filesystem::create_directories(addons_dir, ec);
+                        const std::filesystem::path dst_path = addons_dir / src_path.filename();
+                        if (!std::filesystem::equivalent(src_path, dst_path, ec)) {
+                            ec.clear();
+                            if (std::filesystem::copy_file(src_path, dst_path,
+                                    std::filesystem::copy_options::overwrite_existing, ec)) {
+                                load_path = dst_path;
+                            } else {
+                                gui.set_status_message("Failed to copy extension to addons folder: " + ec.message(), true, 7.0f);
+                                load_path.clear();
+                            }
+                        } else {
+                            load_path = dst_path;
+                        }
+                    }
+                    if (!load_path.empty()) {
+                        size_t prev_ov_count = addon_host.get_overlays().size();
+                        std::string err;
+                        if (addon_host.load_addon_from_path(load_path, &err)) {
+                            auto &ovs = addon_host.get_overlays();
+                            for (size_t k = prev_ov_count; k < ovs.size(); ++k) {
+                                ovs[k].open = true;
+                            }
+                            gui.set_status_message("Loaded extension: " + load_path.filename().string(), false, 4.0f);
+                        } else {
+                            gui.set_status_message("Add Extension failed: " + (err.empty() ? "unknown error" : err), true, 7.0f);
+                        }
+                    }
+                }
+            }
+            if (ImGui::MenuItem("Rescan Addons Folder")) {
+                wchar_t exe_buf[MAX_PATH] = {};
+                if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
+                    size_t prev_ov_count = addon_host.get_overlays().size();
+                    addon_host.scan_and_load_addons(std::filesystem::path(exe_buf).parent_path());
+                    auto &ovs = addon_host.get_overlays();
+                    for (size_t k = prev_ov_count; k < ovs.size(); ++k) {
+                        ovs[k].open = true;
+                    }
+                }
+            }
+            ImGui::Separator();
+
+            auto &overlays = addon_host.get_overlays();
+            const auto &addons = addon_host.get_loaded_addons();
+            if (overlays.empty() && addons.empty()) {
+                ImGui::TextDisabled("No ReShade extensions loaded");
+            } else {
+                for (size_t i = 0; i < overlays.size(); ++i) {
+                    auto &ov = overlays[i];
+                    std::string item_label = ov.title + "##ext_" + std::to_string(i);
+                    if (ImGui::MenuItem(item_label.c_str(), nullptr, ov.open)) {
+                        ov.open = !ov.open;
+                    }
+                }
+                for (size_t i = 0; i < addons.size(); ++i) {
+                    const auto &a = addons[i];
+                    bool has_ov = false;
+                    for (const auto &ov : overlays) {
+                        if (ov.module == a.module) { has_ov = true; break; }
+                    }
+                    if (!has_ov) {
+                        std::string label = (a.name.empty() ? a.path.filename().string() : a.name) +
+                                            (a.registered ? " (no overlay)" : " (unregistered)");
+                        ImGui::MenuItem((label + "##addon_" + std::to_string(i)).c_str(), nullptr, a.registered, false);
+                    }
+                }
+            }
             ImGui::EndMenu();
         }
 

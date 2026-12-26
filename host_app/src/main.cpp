@@ -18,6 +18,7 @@
 #include "GUI/preferences_panel.h"
 #include "GUI/exit_modal.h"
 #include "GUI/tool_requirements.h"
+#include "reshade_addon_host.h"
 
 using CustomUI = gui::GuiManager;
 using ShaderLabEffect = gui::ShaderLabEffect;
@@ -698,6 +699,13 @@ static int run_app(int argc, wchar_t **argv) {
         ~AsyncShaderScanState() { stop(); }
     } async_shader_scan;
     async_shader_scan.start();
+    shaderlab::ReShadeAddonHost::get().initialize(gfx.get_hwnd(), gfx.get_device(), gfx.get_context(), &custom_ui);
+    shaderlab::ReShadeAddonHost::get().set_reload_callback([&]() {
+        custom_ui.request_reload_shaders();
+    });
+    if (exe_file_path[0] != L'\0') {
+        shaderlab::ReShadeAddonHost::get().scan_and_load_addons(fs::path(exe_file_path).parent_path());
+    }
     gfx.add_input_hook(CustomUI::input_hook, &custom_ui);
     EraseTool::get().set_stage_callback(on_erase_stage_changed);
 
@@ -1782,6 +1790,9 @@ static int run_app(int argc, wchar_t **argv) {
                         pipeline.enqueue_precompile(fs::path(new_fx.file_path), pre_w, pre_h, false);
                     }
                 }
+            }
+            if (async_shader_scan.finished_event.exchange(false)) {
+                shaderlab::ReShadeAddonHost::get().dispatch_reloaded_effects();
             }
         }
         if (control_block) {
@@ -2920,6 +2931,7 @@ static int run_app(int argc, wchar_t **argv) {
                     if (control_block) s_last_export_img_as = control_block->request_export_image_as;
                     do_export_image(active_doc_idx, true, req_path);
                 }
+                shaderlab::ReShadeAddonHost::get().set_viewport_size(gfx.get_render_width(), gfx.get_render_height());
                 CustomUI::NewBlankImageRequest blank_req;
                 if (custom_ui.pop_new_blank_image_request(blank_req)) {
                     const uint32_t bw = (std::max)(16u, blank_req.width);
@@ -3849,6 +3861,7 @@ static int run_app(int argc, wchar_t **argv) {
     shaderlab::TextToolEngine::get().shutdown();
     layer_compositor.shutdown();
     pipeline.shutdown();
+    shaderlab::ReShadeAddonHost::get().shutdown();
     custom_ui.shutdown();
     std::wcout << L"[Host] Shutting down host application.\n";
     control_block->host_flags = 0;

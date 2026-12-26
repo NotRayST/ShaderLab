@@ -1,5 +1,6 @@
 #include "left_panel.h"
 #include "gui_manager.h"
+#include "../reshade_addon_host.h"
 #include <imgui.h>
 #include <algorithm>
 
@@ -54,7 +55,9 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
 
     float btn_h = 24.0f;
     float spacing_y = ImGui::GetStyle().ItemSpacing.y;
-    float bottom_controls_h = btn_h * 2.0f + spacing_y;
+    auto &addon_host = shaderlab::ReShadeAddonHost::get();
+    const bool has_left_addons = addon_host.has_docked_addons(shaderlab::AddonDockTarget::LeftPanel);
+    float bottom_controls_h = btn_h * 2.0f + spacing_y + (has_left_addons ? 180.0f : 0.0f);
     ImGui::BeginChild("##EffectListRegion", ImVec2(-1.0f, -(bottom_controls_h + spacing_y)), true);
 
     std::string search_query = gui.m_search_buffer;
@@ -240,6 +243,14 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
     gui.register_dom_last_item("btn_remove_shader", "Remove Shader", "button", false, can_remove);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove selected shader from effect pipeline");
     if (!can_remove) ImGui::EndDisabled();
+
+    if (has_left_addons) {
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::BeginChild("##LeftDockedAddons", ImVec2(-1.0f, -1.0f), false);
+        addon_host.render_docked_addons(shaderlab::AddonDockTarget::LeftPanel);
+        ImGui::EndChild();
+    }
 
     ImDrawList *draw = ImGui::GetWindowDrawList();
     draw->AddLine(ImVec2(left_offset + panel_width - 0.5f, top_offset),

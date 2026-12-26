@@ -5,6 +5,7 @@
 #include "../depth_manager.h"
 #include "../upscale_manager.h"
 #include "../text_tool.h"
+#include "../reshade_addon_host.h"
 #include <imgui.h>
 #include <algorithm>
 #include <cctype>
@@ -957,6 +958,12 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             ImGui::TextDisabled("Drag the vertical amber bar on the canvas.");
         }
 
+        if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelTop)) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            shaderlab::ReShadeAddonHost::get().render_docked_addons(shaderlab::AddonDockTarget::RightPanelTop);
+        }
+
         ImGui::EndChild();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
@@ -1091,6 +1098,10 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         gui.render_layers_panel_fn();
     } else {
         ImGui::TextDisabled("Layers panel unavailable.");
+    }
+    if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelBottom)) {
+        ImGui::Separator();
+        shaderlab::ReShadeAddonHost::get().render_docked_addons(shaderlab::AddonDockTarget::RightPanelBottom);
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();

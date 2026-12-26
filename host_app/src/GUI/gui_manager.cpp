@@ -9,6 +9,7 @@
 #include "status_bar.h"
 #include "../erase_tool.h"
 #include "../resource.h"
+#include "../reshade_addon_host.h"
 
 #include <windowsx.h>
 #include <imgui_internal.h>
@@ -2084,6 +2085,8 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         }
     }
 
+    shaderlab::ReShadeAddonHost::get().dispatch_overlay_events();
+    shaderlab::ReShadeAddonHost::get().render_floating_addon_windows();
 
     if (m_show_new_image_modal) {
         ImGui::OpenPopup("New Blank Image");
