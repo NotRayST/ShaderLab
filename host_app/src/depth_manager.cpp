@@ -1748,7 +1748,7 @@ bool DepthManager::export_depth(
         push_chunk("IHDR", ihdr, sizeof(ihdr));
         push_chunk("IDAT", zbuf.data(), zbuf.size());
         push_chunk("IEND", nullptr, 0);
-        std::wstring tmp_p = output_path.wstring() + L".tmp";
+        std::wstring tmp_p = output_path + L".tmp";
         std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) {
             out_error = "Failed to open PNG output file";

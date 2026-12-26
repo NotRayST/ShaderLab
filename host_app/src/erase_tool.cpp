@@ -963,7 +963,7 @@ bool EraseTool::trigger_erase(const std::wstring &base_image_path, const std::ws
                     success = true;
                 } else if (!wait_ok) {
                     log(2, "LaMa daemon timed out after 120s; stopping daemon before fallback");
-                    stop_daemon();
+                    stop_worker();
                 }
             }
 
