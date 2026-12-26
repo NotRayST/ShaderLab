@@ -5,7 +5,6 @@
 #include "../depth_manager.h"
 #include "../upscale_manager.h"
 #include "../text_tool.h"
-#include "../reshade_addon_host.h"
 #include <imgui.h>
 #include <algorithm>
 #include <cctype>
@@ -222,7 +221,8 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         (std::max)(140.0f, content_h - 140.0f - splitter_h)
     );
 
-    ImGui::BeginChild("##TopContextSection", ImVec2(-1.0f, top_h), false,
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyle().Colors[ImGuiCol_WindowBg]);
+    ImGui::BeginChild("##TopContextSection", ImVec2(0.0f, top_h), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     const bool is_hand = (gui.m_active_tool == ActiveTool::Hand);
@@ -256,8 +256,8 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.19f, 0.22f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.26f, 0.30f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Button));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_ButtonHovered));
         }
         if (ImGui::SmallButton(lbl)) {
             on_click();
@@ -285,14 +285,17 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             gui.m_active_tool == ActiveTool::Text;
         float bottom_btn_h = has_bottom_btn ? 24.0f : 0.0f;
         float spacing_y = has_bottom_btn ? ImGui::GetStyle().ItemSpacing.y : 0.0f;
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyleColorVec4(ImGuiCol_ChildBg));
-        ImGui::BeginChild("##PropertiesScrollArea", ImVec2(-1.0f, has_bottom_btn ? -(bottom_btn_h + spacing_y) : -1.0f), ImGuiChildFlags_AlwaysUseWindowPadding);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyle().Colors[ImGuiCol_ChildBg]);
+        ImGui::BeginChild("##PropertiesScrollArea", ImVec2(0.0f, has_bottom_btn ? -(bottom_btn_h + spacing_y) : 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding);
+
+        auto &fx_list = gui.m_edit_layer_effects ? gui.m_layer_effects : gui.m_effects;
+        int sel_idx = gui.m_edit_layer_effects ? gui.m_selected_layer_effect_idx : gui.m_selected_effect_idx;
 
         if (show_shaders) {
         // --- SHADERS PROPERTY INSPECTOR ---
-        if (gui.m_selected_effect_idx >= 0 && gui.m_selected_effect_idx < static_cast<int>(gui.m_effects.size())) {
-            auto &fx = gui.m_effects[gui.m_selected_effect_idx];
+        if (sel_idx >= 0 && sel_idx < static_cast<int>(fx_list.size())) {
+            auto &fx = fx_list[sel_idx];
 
             bool prev_en = fx.enabled;
             if (ImGui::Checkbox("##insp_fx_enable", &fx.enabled)) {
@@ -300,6 +303,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                 fx.enabled = prev_en;
                 gui.notify_before_edit((nxt_en ? "Enable " : "Disable ") + fx.name);
                 fx.enabled = nxt_en;
+                if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
                 gui.mark_active_document_dirty();
             }
             gui.register_dom_last_item("insp_shader_enable", fx.name + " Enable", "checkbox", fx.enabled);
@@ -417,7 +421,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                         } else {
                             ImGui::SetNextItemOpen(!grp.default_closed, ImGuiCond_Once);
                         }
-                        std::string hdr_id = grp.title + "##cat_" + std::to_string(gui.m_selected_effect_idx) + "_" + std::to_string(gi);
+                        std::string hdr_id = grp.title + "##cat_" + std::to_string(sel_idx) + "_" + std::to_string(gi);
                         open = ImGui::CollapsingHeader(hdr_id.c_str());
                     }
                     if (!open) continue;
@@ -426,7 +430,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                     bool tbl_open = false;
                     auto ensure_table = [&]() -> bool {
                         if (!tbl_open) {
-                            std::string tbl_id = "##propgrid_" + std::to_string(gui.m_selected_effect_idx) + "_" + std::to_string(gi) + "_" + std::to_string(tbl_seq++);
+                            std::string tbl_id = "##propgrid_" + std::to_string(sel_idx) + "_" + std::to_string(gi) + "_" + std::to_string(tbl_seq++);
                             tbl_open = ImGui::BeginTable(tbl_id.c_str(), 3, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX);
                             if (tbl_open) {
                                 ImGui::TableSetupColumn("Param", ImGuiTableColumnFlags_WidthStretch, 0.42f);
@@ -479,7 +483,9 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                             }
 
                             ImGui::TableSetColumnIndex(1);
-                            draw_uniform_control(gui, fx, gui.m_selected_effect_idx, u, u_idx);
+                            if (draw_uniform_control(gui, fx, sel_idx, u, u_idx) && gui.m_edit_layer_effects) {
+                                gui.m_layer_effects_dirty = true;
+                            }
 
                             ImGui::TableSetColumnIndex(2);
                             const bool is_def = u.is_default();
@@ -508,7 +514,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         }
         } else if (gui.m_active_tool == ActiveTool::Hand) {
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "VIEWPORT & NAVIGATION");
+            ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "VIEWPORT & NAVIGATION");
             ImGui::PopTextWrapPos();
             ImGui::Separator();
 
@@ -536,7 +542,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         }
 
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "CALIBRATION & PREVIEW");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "CALIBRATION & PREVIEW");
         ImGui::PopTextWrapPos();
         ImGui::Separator();
 
@@ -562,7 +568,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         ImGui::Spacing();
 
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "MACHINE LEARNING ESTIMATION");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "MACHINE LEARNING ESTIMATION");
         ImGui::PopTextWrapPos();
         ImGui::Separator();
 
@@ -592,7 +598,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         } else if (gui.m_active_tool == ActiveTool::AiInpaint) {
         // --- TAB 2: AI INPAINT ---
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "AI INPAINT TOOL (LAMA)");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "AI INPAINT TOOL (LAMA)");
         ImGui::PopTextWrapPos();
         ImGui::Separator();
 
@@ -675,7 +681,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             }
         }
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "ERASE HISTORY");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "ERASE HISTORY");
         ImGui::PopTextWrapPos();
         ImGui::Separator();
 
@@ -775,6 +781,44 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                 gui.mark_active_document_dirty();
             }
             gui.register_dom_last_item("move_btn_center", "Center Layer", "button", false, !gui.m_active_layer_view.lock_position);
+
+            float sx_pct = gui.m_active_layer_view.scale_x * 100.0f;
+            float sy_pct = gui.m_active_layer_view.scale_y * 100.0f;
+            ImGui::TextDisabled("Scale");
+            ImGui::SetNextItemWidth(half_w);
+            if (ImGui::DragFloat("##scale_x", &sx_pct, 0.5f, 5.0f, 3200.0f, "W: %.1f%%")) {
+                gui.notify_before_edit("Scale Layer", "move_scale_x_panel");
+                gui.m_active_layer_view.scale_x = sx_pct * 0.01f;
+                gui.m_has_pending_layer_scale = true;
+                gui.m_pending_scale_x = gui.m_active_layer_view.scale_x;
+                gui.m_pending_scale_y = gui.m_active_layer_view.scale_y;
+                if (gui.on_set_layer_scale) gui.on_set_layer_scale(gui.m_pending_scale_x, gui.m_pending_scale_y);
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("move_input_scale_x", "Scale X", "slider", false, !gui.m_active_layer_view.lock_position);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(half_w);
+            if (ImGui::DragFloat("##scale_y", &sy_pct, 0.5f, 5.0f, 3200.0f, "H: %.1f%%")) {
+                gui.notify_before_edit("Scale Layer", "move_scale_y_panel");
+                gui.m_active_layer_view.scale_y = sy_pct * 0.01f;
+                gui.m_has_pending_layer_scale = true;
+                gui.m_pending_scale_x = gui.m_active_layer_view.scale_x;
+                gui.m_pending_scale_y = gui.m_active_layer_view.scale_y;
+                if (gui.on_set_layer_scale) gui.on_set_layer_scale(gui.m_pending_scale_x, gui.m_pending_scale_y);
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("move_input_scale_y", "Scale Y", "slider", false, !gui.m_active_layer_view.lock_position);
+            if (ImGui::Button("Reset Scale (100%)", ImVec2(-1.0f, 24.0f))) {
+                gui.notify_before_edit("Reset Scale");
+                gui.m_active_layer_view.scale_x = 1.0f;
+                gui.m_active_layer_view.scale_y = 1.0f;
+                gui.m_has_pending_layer_scale = true;
+                gui.m_pending_scale_x = 1.0f;
+                gui.m_pending_scale_y = 1.0f;
+                if (gui.on_set_layer_scale) gui.on_set_layer_scale(1.0f, 1.0f);
+                gui.mark_active_document_dirty();
+            }
+            gui.register_dom_last_item("move_btn_reset_scale", "Reset Scale", "button", false, !gui.m_active_layer_view.lock_position);
             ImGui::EndDisabled();
 
             ImGui::Checkbox("Show Layer Bounds", &gui.m_show_layer_bounds);
@@ -913,24 +957,19 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             ImGui::TextDisabled("Drag the vertical amber bar on the canvas.");
         }
 
-        if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelTop)) {
-            ImGui::Spacing();
-            ImGui::Separator();
-            shaderlab::ReShadeAddonHost::get().render_docked_addons(shaderlab::AddonDockTarget::RightPanelTop);
-        }
-
         ImGui::EndChild();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
 
         // Pinned Bottom Action Button (24px height, matches left panel buttons)
         if (show_shaders) {
-            bool has_effect = (gui.m_selected_effect_idx >= 0 && gui.m_selected_effect_idx < static_cast<int>(gui.m_effects.size()));
+            bool has_effect = (sel_idx >= 0 && sel_idx < static_cast<int>(fx_list.size()));
             if (!has_effect) ImGui::BeginDisabled();
             if (ImGui::Button("Reset Parameters to Default", ImVec2(-1.0f, bottom_btn_h))) {
                 if (has_effect) {
-                    gui.notify_before_edit("Reset " + gui.m_effects[gui.m_selected_effect_idx].name + " Parameters");
-                    gui.m_effects[gui.m_selected_effect_idx].reset_uniforms();
+                    gui.notify_before_edit("Reset " + fx_list[sel_idx].name + " Parameters");
+                    fx_list[sel_idx].reset_uniforms();
+                    if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
                     gui.mark_active_document_dirty();
                 }
             }
@@ -1028,8 +1067,9 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
     }
 
     ImGui::EndChild(); // ##TopContextSection
+    ImGui::PopStyleColor();
 
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.21f, 0.24f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Separator));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
     ImGui::Button("##right_panel_splitter", ImVec2(-1.0f, splitter_h));
@@ -1044,18 +1084,16 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
     }
     ImGui::PopStyleColor(3);
 
-    ImGui::BeginChild("##BottomLayersSection", ImVec2(-1.0f, -1.0f), false,
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyle().Colors[ImGuiCol_WindowBg]);
+    ImGui::BeginChild("##BottomLayersSection", ImVec2(0.0f, 0.0f), false,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (gui.render_layers_panel_fn) {
         gui.render_layers_panel_fn();
     } else {
         ImGui::TextDisabled("Layers panel unavailable.");
     }
-    if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelBottom)) {
-        ImGui::Separator();
-        shaderlab::ReShadeAddonHost::get().render_docked_addons(shaderlab::AddonDockTarget::RightPanelBottom);
-    }
     ImGui::EndChild();
+    ImGui::PopStyleColor();
 
     // Left border drawn in panel window draw list
     ImDrawList *draw = ImGui::GetWindowDrawList();

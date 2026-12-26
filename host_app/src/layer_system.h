@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <functional>
 #include "GUI/types.h"
 
 using Microsoft::WRL::ComPtr;
@@ -62,6 +63,8 @@ struct DocumentLayer {
     float shadow_blur = 3.0f;
     float shadow_color[4] = { 0.0f, 0.0f, 0.0f, 0.6f };
 
+    std::vector<gui::ShaderLabEffect> effects;
+
     void mark_dirty() { gpu_dirty = true; }
     bool is_locked_all() const { return lock_alpha && lock_pixels && lock_position; }
     void set_locked_all(bool locked) { lock_alpha = lock_pixels = lock_position = locked; }
@@ -104,6 +107,8 @@ struct LayerStack {
 
 class LayerCompositor {
 public:
+    using LayerFilterFn = std::function<ID3D11ShaderResourceView *(DocumentLayer &layer, ID3D11ShaderResourceView *src_srv)>;
+
     bool initialize(ID3D11Device *device);
     void shutdown();
 
@@ -113,7 +118,8 @@ public:
         ID3D11DeviceContext *context,
         uint32_t doc_w,
         uint32_t doc_h,
-        std::vector<DocumentLayer> &layers
+        std::vector<DocumentLayer> &layers,
+        const LayerFilterFn &layer_filter = nullptr
     );
 
     // Composites a two-layer slice into a doc_w x doc_h RGBA8 target (used by Merge Down).
@@ -122,7 +128,8 @@ public:
         uint32_t doc_w,
         uint32_t doc_h,
         DocumentLayer &bottom,
-        DocumentLayer &top
+        DocumentLayer &top,
+        const LayerFilterFn &layer_filter = nullptr
     );
 
     ID3D11Texture2D *get_composited_texture() const { return m_last_tex; }
@@ -144,7 +151,8 @@ private:
         uint32_t doc_w,
         uint32_t doc_h,
         DocumentLayer *const *layer_ptrs,
-        size_t count
+        size_t count,
+        const LayerFilterFn &layer_filter = nullptr
     );
 
     ComPtr<ID3D11Device> m_device;

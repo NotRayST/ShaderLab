@@ -702,6 +702,7 @@ bool render_preferences_tab(
     const ImGuiStyle &st = ImGui::GetStyle();
     const float footer_h = ImGui::GetFrameHeightWithSpacing() + st.ItemSpacing.y + 4.0f;
 
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyle().Colors[ImGuiCol_WindowBg]);
     if (ImGui::BeginChild("PrefsScrollBody", ImVec2(0.0f, -footer_h), false)) {
         // Section 1: Theme Presets & Colors
         if (ImGui::CollapsingHeader("Theme & Colors", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -862,6 +863,7 @@ bool render_preferences_tab(
         }
     }
     ImGui::EndChild();
+    ImGui::PopStyleColor();
 
     // Pinned footer bar: Save + Reset Theme
     ImGui::Separator();

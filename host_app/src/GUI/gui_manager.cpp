@@ -9,7 +9,6 @@
 #include "status_bar.h"
 #include "../erase_tool.h"
 #include "../resource.h"
-#include "../reshade_addon_host.h"
 
 #include <windowsx.h>
 #include <imgui_internal.h>
@@ -163,6 +162,7 @@ void GuiManager::set_active_tool(ActiveTool tool) {
     if (prev != tool) {
         m_horizon_state.is_drawing_line = false;
         m_is_dragging_move = false;
+    m_move_active_handle = -1;
         m_is_dragging_crop = false;
         m_crop_state.active_handle = -1;
         if (m_is_raster_erasing) {
@@ -361,6 +361,68 @@ int GuiManager::hit_test_crop_handle(float sx, float sy) const {
     return -1;
 }
 
+void GuiManager::get_active_layer_corners_doc(ImVec2 corners[4]) const {
+    const float lw = (m_active_layer_view.valid && m_active_layer_view.width > 0)
+        ? static_cast<float>(m_active_layer_view.width)
+        : static_cast<float>(m_last_img_w);
+    const float lh = (m_active_layer_view.valid && m_active_layer_view.height > 0)
+        ? static_cast<float>(m_active_layer_view.height)
+        : static_cast<float>(m_last_img_h);
+    const float cx = m_active_layer_view.offset_x + lw * 0.5f;
+    const float cy = m_active_layer_view.offset_y + lh * 0.5f;
+    const float hw = lw * 0.5f * std::abs(m_active_layer_view.scale_x);
+    const float hh = lh * 0.5f * std::abs(m_active_layer_view.scale_y);
+    const float rad = m_active_layer_view.rotation_deg * (3.14159265358979323846f / 180.0f);
+    const float cos_r = std::cos(rad);
+    const float sin_r = std::sin(rad);
+    const float lx[4] = { -hw, hw, hw, -hw };
+    const float ly[4] = { -hh, -hh, hh, hh };
+    for (int i = 0; i < 4; ++i) {
+        corners[i] = ImVec2(cx + lx[i] * cos_r - ly[i] * sin_r,
+                            cy + lx[i] * sin_r + ly[i] * cos_r);
+    }
+}
+
+int GuiManager::hit_test_move_handle(float sx, float sy) const {
+    if (m_active_tool != ActiveTool::Move || !m_show_layer_bounds || m_last_img_w == 0 || m_last_img_h == 0) {
+        return -1;
+    }
+
+    float cx = 0.0f, cy = 0.0f, eff_zoom = 1.0f, cos_a = 1.0f, sin_a = 0.0f;
+    compute_viewport_metrics(m_canvas_view_x, m_canvas_view_y, m_canvas_view_w, m_canvas_view_h,
+                             m_last_img_w, m_last_img_h, m_last_zoom, m_last_pan_x, m_last_pan_y,
+                             m_last_angle, cx, cy, eff_zoom, cos_a, sin_a);
+    const float hw = static_cast<float>(m_last_img_w) * 0.5f;
+    const float hh = static_cast<float>(m_last_img_h) * 0.5f;
+    auto to_scr = [&](float dx, float dy) -> ImVec2 {
+        const float qx = dx - (hw + m_last_pan_x);
+        const float qy = dy - (hh + m_last_pan_y);
+        return ImVec2(cx + (qx * cos_a - qy * sin_a) * eff_zoom,
+                      cy + (qx * sin_a + qy * cos_a) * eff_zoom);
+    };
+
+    ImVec2 dc[4];
+    get_active_layer_corners_doc(dc);
+    const ImVec2 tl = to_scr(dc[0].x, dc[0].y);
+    const ImVec2 tr = to_scr(dc[1].x, dc[1].y);
+    const ImVec2 br = to_scr(dc[2].x, dc[2].y);
+    const ImVec2 bl = to_scr(dc[3].x, dc[3].y);
+
+    const ImVec2 pt(sx, sy);
+    constexpr float kCornerRadius = 10.0f;
+    if (std::hypot(pt.x - tl.x, pt.y - tl.y) <= kCornerRadius) return 0;
+    if (std::hypot(pt.x - tr.x, pt.y - tr.y) <= kCornerRadius) return 1;
+    if (std::hypot(pt.x - br.x, pt.y - br.y) <= kCornerRadius) return 2;
+    if (std::hypot(pt.x - bl.x, pt.y - bl.y) <= kCornerRadius) return 3;
+
+    constexpr float kEdgeDist = 8.0f;
+    if (point_segment_dist(pt, tl, tr) <= kEdgeDist) return 4;
+    if (point_segment_dist(pt, tr, br) <= kEdgeDist) return 5;
+    if (point_segment_dist(pt, br, bl) <= kEdgeDist) return 6;
+    if (point_segment_dist(pt, bl, tl) <= kEdgeDist) return 7;
+    return -1;
+}
+
 void GuiManager::request_inpaint() {
     if (EraseTool::get().is_processing() || m_inpaint_is_busy) return;
     if (!EraseTool::get().has_mask_edits() && m_erase_strokes.empty()) return;
@@ -541,6 +603,9 @@ GuiManager::CursorHitState GuiManager::compute_cursor_hit_state(POINT pt) const 
     hit.crop_handle = (hit.in_canvas && m_active_tool == ActiveTool::Crop)
         ? hit_test_crop_handle(static_cast<float>(pt.x), static_cast<float>(pt.y))
         : -1;
+    hit.move_handle = (hit.in_canvas && m_active_tool == ActiveTool::Move)
+        ? hit_test_move_handle(static_cast<float>(pt.x), static_cast<float>(pt.y))
+        : -1;
     return hit;
 }
 
@@ -607,6 +672,20 @@ void GuiManager::apply_cursor_for_state(const CursorHitState &hit) {
             return;
         }
         if (m_active_tool == ActiveTool::Move) {
+            const int mh = m_is_dragging_move ? m_move_active_handle : hit.move_handle;
+            switch (mh) {
+            case 0:
+            case 2: SetCursor(LoadCursor(nullptr, IDC_SIZENWSE)); m_active_cursor_name = "sizenwse"; return;
+            case 1:
+            case 3: SetCursor(LoadCursor(nullptr, IDC_SIZENESW)); m_active_cursor_name = "sizenesw"; return;
+            case 4:
+            case 6: SetCursor(LoadCursor(nullptr, IDC_SIZENS));   m_active_cursor_name = "sizens"; return;
+            case 5:
+            case 7: SetCursor(LoadCursor(nullptr, IDC_SIZEWE));   m_active_cursor_name = "sizewe"; return;
+            default: SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); m_active_cursor_name = "sizeall"; return;
+            }
+        }
+        if (m_active_tool == ActiveTool::Move && false) {
             SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
             m_active_cursor_name = "sizeall";
             return;
@@ -689,6 +768,7 @@ void GuiManager::cancel_all_drags() {
     m_last_paint_px = ImVec2(-1.0f, -1.0f);
     m_horizon_state.is_drawing_line = false;
     m_is_dragging_move = false;
+    m_move_active_handle = -1;
     m_move_locked_axis = 0;
     m_is_dragging_crop = false;
     m_crop_state.active_handle = -1;
@@ -749,6 +829,9 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
 
     const CursorHitState hit = self->compute_cursor_hit_state(pt);
     const bool active_drag = self->has_active_drag();
+    if (msg == WM_MOUSEMOVE && active_drag) {
+        ImGui_ImplWin32_WndProcHandler(self->m_hwnd, msg, wParam, lParam);
+    }
 
     if (msg == WM_SETCURSOR) {
         if (LOWORD(lParam) != HTCLIENT && !active_drag) {
@@ -1115,6 +1198,81 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
 
     // 4. Continue active Move Tool drag (Feature #8)
     if (self->m_is_dragging_move) {
+        if (msg == WM_MOUSEMOVE && self->m_move_active_handle >= 0 && self->m_move_active_handle < 8) {
+            self->m_cursor_in_client = hit.in_client;
+            const int h = self->m_move_active_handle;
+            const float lw = (self->m_active_layer_view.valid && self->m_active_layer_view.width > 0)
+                ? static_cast<float>(self->m_active_layer_view.width)
+                : static_cast<float>(self->m_last_img_w);
+            const float lh = (self->m_active_layer_view.valid && self->m_active_layer_view.height > 0)
+                ? static_cast<float>(self->m_active_layer_view.height)
+                : static_cast<float>(self->m_last_img_h);
+            if (lw > 0.0f && lh > 0.0f) {
+                float doc_x = 0.0f, doc_y = 0.0f;
+                self->screen_to_doc_px(static_cast<float>(pt.x), static_cast<float>(pt.y), doc_x, doc_y);
+                const float rad = self->m_active_layer_view.rotation_deg * (3.14159265358979323846f / 180.0f);
+                const float cos_r = std::cos(rad);
+                const float sin_r = std::sin(rad);
+                const float ddx = doc_x - self->m_move_scale_start_doc.x;
+                const float ddy = doc_y - self->m_move_scale_start_doc.y;
+                const float local_dx = ddx * cos_r + ddy * sin_r;
+                const float local_dy = -ddx * sin_r + ddy * cos_r;
+
+                const bool has_left = (h == 0 || h == 3 || h == 7);
+                const bool has_right = (h == 1 || h == 2 || h == 5);
+                const bool has_top = (h == 0 || h == 1 || h == 4);
+                const bool has_bottom = (h == 2 || h == 3 || h == 6);
+
+                const float abs_sx0 = (std::max)(0.05f, std::abs(self->m_move_scale_start_sx));
+                const float abs_sy0 = (std::max)(0.05f, std::abs(self->m_move_scale_start_sy));
+                const float w0 = lw * abs_sx0;
+                const float h0 = lh * abs_sy0;
+                const float w1 = w0 + (has_right ? local_dx : (has_left ? -local_dx : 0.0f));
+                const float h1 = h0 + (has_bottom ? local_dy : (has_top ? -local_dy : 0.0f));
+                float new_sx = std::clamp(w1 / lw, 0.05f, 32.0f);
+                float new_sy = std::clamp(h1 / lh, 0.05f, 32.0f);
+
+                const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (shift && h < 4) {
+                    const float rx = new_sx / abs_sx0;
+                    const float ry = new_sy / abs_sy0;
+                    const float r = (std::abs(rx - 1.0f) >= std::abs(ry - 1.0f)) ? rx : ry;
+                    new_sx = std::clamp(abs_sx0 * r, 0.05f, 32.0f);
+                    new_sy = std::clamp(abs_sy0 * r, 0.05f, 32.0f);
+                }
+
+                const float dw = (new_sx * lw) - w0;
+                const float dh = (new_sy * lh) - h0;
+                const float c_dx = has_right ? (dw * 0.5f) : (has_left ? (-dw * 0.5f) : 0.0f);
+                const float c_dy = has_bottom ? (dh * 0.5f) : (has_top ? (-dh * 0.5f) : 0.0f);
+                const float doc_cx_shift = c_dx * cos_r - c_dy * sin_r;
+                const float doc_cy_shift = c_dx * sin_r + c_dy * cos_r;
+
+                const float signed_sx = (self->m_move_scale_start_sx < 0.0f) ? -new_sx : new_sx;
+                const float signed_sy = (self->m_move_scale_start_sy < 0.0f) ? -new_sy : new_sy;
+                const float new_ox = self->m_move_scale_start_ox + doc_cx_shift;
+                const float new_oy = self->m_move_scale_start_oy + doc_cy_shift;
+
+                self->m_active_layer_view.scale_x = signed_sx;
+                self->m_active_layer_view.scale_y = signed_sy;
+                self->m_active_layer_view.offset_x = new_ox;
+                self->m_active_layer_view.offset_y = new_oy;
+                self->m_has_pending_layer_scale = true;
+                self->m_pending_scale_x = signed_sx;
+                self->m_pending_scale_y = signed_sy;
+                self->m_has_pending_abs_offset = true;
+                self->m_pending_abs_offset_x = new_ox;
+                self->m_pending_abs_offset_y = new_oy;
+                if (self->on_set_layer_scale) self->on_set_layer_scale(signed_sx, signed_sy);
+                if (self->on_set_layer_offset) self->on_set_layer_offset(new_ox, new_oy);
+                self->mark_active_document_dirty();
+            }
+            self->apply_cursor_for_state(hit);
+            return true;
+        }
+        if (msg == WM_LBUTTONUP) {
+            self->m_move_active_handle = -1;
+        }
         if (!is_mouse_msg) return false;
         if (msg == WM_MOUSEMOVE) {
             self->m_cursor_in_client = hit.in_client;
@@ -1339,6 +1497,17 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 self->m_is_dragging_move = true;
                 self->m_move_drag_last_screen = ImVec2(static_cast<float>(pt.x), static_cast<float>(pt.y));
                 self->m_move_drag_accum = ImVec2(0.0f, 0.0f);
+            self->m_move_active_handle = (self->m_show_layer_bounds && hit.move_handle >= 0 && hit.move_handle < 8)
+                ? hit.move_handle : -1;
+            if (self->m_move_active_handle >= 0) {
+                self->notify_before_edit("Scale Layer", "move_scale_drag");
+                self->m_move_scale_start_sx = self->m_active_layer_view.scale_x;
+                self->m_move_scale_start_sy = self->m_active_layer_view.scale_y;
+                self->m_move_scale_start_ox = self->m_active_layer_view.offset_x;
+                self->m_move_scale_start_oy = self->m_active_layer_view.offset_y;
+                self->screen_to_doc_px(static_cast<float>(pt.x), static_cast<float>(pt.y),
+                                       self->m_move_scale_start_doc.x, self->m_move_scale_start_doc.y);
+            }
                 self->m_move_locked_axis = 0;
             }
             self->apply_cursor_for_state(hit);
@@ -1516,7 +1685,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
 
         switch (m_active_tool) {
         case ActiveTool::Move: {
-            ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.94f, 1.0f), "Move (V)");
+            ImGui::TextUnformatted("Move (V)");
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -1579,7 +1748,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
         }
 
         case ActiveTool::Rotate: {
-            ImGui::TextColored(ImVec4(0.95f, 0.84f, 0.35f, 1.0f), "Rotate (R)");
+            ImGui::TextUnformatted("Rotate (R)");
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -1646,7 +1815,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
         }
 
         case ActiveTool::Crop: {
-            ImGui::TextColored(ImVec4(0.85f, 0.90f, 0.96f, 1.0f), "Crop (C)");
+            ImGui::TextUnformatted("Crop (C)");
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -1707,7 +1876,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
         }
 
         case ActiveTool::RasterErase: {
-            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.45f, 1.0f), "Eraser (E)");
+            ImGui::TextUnformatted("Eraser (E)");
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -1746,7 +1915,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
         }
 
         case ActiveTool::AiInpaint: {
-            ImGui::TextColored(ImVec4(0.95f, 0.50f, 0.50f, 1.0f), "AI Object Erase (J)");
+            ImGui::TextUnformatted("AI Object Erase (J)");
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -1787,19 +1956,19 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
         }
 
         case ActiveTool::Text:
-            ImGui::TextColored(ImVec4(0.65f, 0.82f, 1.0f, 1.0f), "Text Tool (T)");
+            ImGui::TextUnformatted("Text Tool (T)");
             ImGui::SameLine();
             ImGui::TextDisabled("| Click anywhere on the canvas to place or edit a DirectWrite text layer.");
             break;
 
         case ActiveTool::Upscale:
-            ImGui::TextColored(ImVec4(0.60f, 0.92f, 0.72f, 1.0f), "AI Upscaler (U)");
+            ImGui::TextUnformatted("AI Upscaler (U)");
             ImGui::SameLine();
             ImGui::TextDisabled("| Choose Real-ESRGAN / RealPLKSR model and factor (2x / 4x) in the Upscale tab.");
             break;
 
         case ActiveTool::Depth:
-            ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "3D Depth (D)");
+            ImGui::TextUnformatted("3D Depth (D)");
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -1808,7 +1977,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
             break;
 
         case ActiveTool::Split:
-            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.35f, 1.0f), "Split Compare (B)");
+            ImGui::TextUnformatted("Split Compare (B)");
             ImGui::SameLine();
             ImGui::TextDisabled("|");
             ImGui::SameLine();
@@ -1822,7 +1991,7 @@ void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float
 
         case ActiveTool::Hand:
         default:
-            ImGui::TextColored(ImVec4(0.75f, 0.82f, 0.90f, 1.0f), "Hand Tool (H)");
+            ImGui::TextUnformatted("Hand Tool (H)");
             ImGui::SameLine();
             ImGui::TextDisabled("| Drag to pan, scroll to zoom");
             ImGui::SameLine();
@@ -1915,8 +2084,6 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         }
     }
 
-    shaderlab::ReShadeAddonHost::get().dispatch_overlay_events();
-    shaderlab::ReShadeAddonHost::get().render_floating_addon_windows();
 
     if (m_show_new_image_modal) {
         ImGui::OpenPopup("New Blank Image");
@@ -2029,7 +2196,7 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
 
     if (ImGui::BeginPopupModal("About ShaderLab", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushTextWrapPos(280.0f);
-        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "ShaderLab Studio v2.0");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "ShaderLab Studio v2.0");
         ImGui::TextDisabled("Realtime Shader, Layer & Depth Compositing Studio");
         ImGui::Separator();
         ImGui::TextWrapped("High-performance D3D11 layer & shader workbench for ReShade FX, HLSL, Unity, and Godot shaders with neural inpainting, upscaling, and depth estimation.");
@@ -2048,7 +2215,7 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
 
     if (ImGui::BeginPopupModal("Keyboard Shortcuts", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushTextWrapPos(380.0f);
-        ImGui::TextColored(ImVec4(0.45f, 0.75f, 1.0f, 1.0f), "Keyboard Shortcuts Reference");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "Keyboard Shortcuts Reference");
         ImGui::Separator();
         ImGui::TextUnformatted("Tools:");
         ImGui::BulletText("V: Move Layer Tool");
@@ -2265,6 +2432,7 @@ void GuiManager::simulate_canvas_mouse(float x, float y, int act) {
             nudge_active_layer(dx, dy, "move_drag");
         } else if (act == 3 && m_is_dragging_move) {
             m_is_dragging_move = false;
+    m_move_active_handle = -1;
             m_move_locked_axis = 0;
             notify_end_edit_gesture();
         }

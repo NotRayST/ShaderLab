@@ -533,20 +533,70 @@ bool LayerStack::crop_all_layers(uint32_t crop_x, uint32_t crop_y, uint32_t crop
             continue;
         }
         std::vector<uint8_t> cropped(static_cast<size_t>(crop_w) * crop_h * 4, 0);
-        int off_x = static_cast<int>(std::lround(layer.offset_x));
-        int off_y = static_cast<int>(std::lround(layer.offset_y));
+        const bool is_identity_xf = (std::abs(layer.scale_x - 1.0f) < 0.0001f &&
+                                     std::abs(layer.scale_y - 1.0f) < 0.0001f &&
+                                     std::abs(layer.rotation_deg) < 0.001f);
+        if (is_identity_xf) {
+            int off_x = static_cast<int>(std::lround(layer.offset_x));
+            int off_y = static_cast<int>(std::lround(layer.offset_y));
 
-        for (uint32_t dy = 0; dy < crop_h; ++dy) {
-            int sx_base = static_cast<int>(crop_x) - off_x;
-            int sy = static_cast<int>(crop_y + dy) - off_y;
-            if (sy < 0 || sy >= static_cast<int>(layer.height)) continue;
+            for (uint32_t dy = 0; dy < crop_h; ++dy) {
+                int sx_base = static_cast<int>(crop_x) - off_x;
+                int sy = static_cast<int>(crop_y + dy) - off_y;
+                if (sy < 0 || sy >= static_cast<int>(layer.height)) continue;
 
-            for (uint32_t dx = 0; dx < crop_w; ++dx) {
-                int sx = sx_base + static_cast<int>(dx);
-                if (sx < 0 || sx >= static_cast<int>(layer.width)) continue;
-                size_t src_idx = (static_cast<size_t>(sy) * layer.width + static_cast<size_t>(sx)) * 4;
-                size_t dst_idx = (static_cast<size_t>(dy) * crop_w + static_cast<size_t>(dx)) * 4;
-                std::memcpy(&cropped[dst_idx], &layer.rgba_pixels[src_idx], 4);
+                for (uint32_t dx = 0; dx < crop_w; ++dx) {
+                    int sx = sx_base + static_cast<int>(dx);
+                    if (sx < 0 || sx >= static_cast<int>(layer.width)) continue;
+                    size_t src_idx = (static_cast<size_t>(sy) * layer.width + static_cast<size_t>(sx)) * 4;
+                    size_t dst_idx = (static_cast<size_t>(dy) * crop_w + static_cast<size_t>(dx)) * 4;
+                    std::memcpy(&cropped[dst_idx], &layer.rgba_pixels[src_idx], 4);
+                }
+            }
+        } else {
+            const float lw = static_cast<float>(layer.width);
+            const float lh = static_cast<float>(layer.height);
+            const float cx = lw * 0.5f + layer.offset_x;
+            const float cy = lh * 0.5f + layer.offset_y;
+            const float rad = layer.rotation_deg * kDegToRad;
+            const float cos_r = std::cos(rad);
+            const float sin_r = std::sin(rad);
+            const float safe_sx = std::abs(layer.scale_x) > 0.001f ? layer.scale_x : (layer.scale_x < 0.0f ? -0.001f : 0.001f);
+            const float safe_sy = std::abs(layer.scale_y) > 0.001f ? layer.scale_y : (layer.scale_y < 0.0f ? -0.001f : 0.001f);
+
+            for (uint32_t dy = 0; dy < crop_h; ++dy) {
+                const float doc_y = static_cast<float>(crop_y + dy) + 0.5f;
+                const float rel_y = doc_y - cy;
+                for (uint32_t dx = 0; dx < crop_w; ++dx) {
+                    const float doc_x = static_cast<float>(crop_x + dx) + 0.5f;
+                    const float rel_x = doc_x - cx;
+                    const float rot_x = rel_x * cos_r + rel_y * sin_r;
+                    const float rot_y = -rel_x * sin_r + rel_y * cos_r;
+                    const float lx = (rot_x / safe_sx) + lw * 0.5f;
+                    const float ly = (rot_y / safe_sy) + lh * 0.5f;
+                    if (lx < 0.0f || lx >= lw || ly < 0.0f || ly >= lh) continue;
+
+                    const float fx = lx - 0.5f;
+                    const float fy = ly - 0.5f;
+                    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(layer.width) - 1);
+                    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(layer.height) - 1);
+                    const int x1 = std::clamp(x0 + 1, 0, static_cast<int>(layer.width) - 1);
+                    const int y1 = std::clamp(y0 + 1, 0, static_cast<int>(layer.height) - 1);
+                    const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                    const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+
+                    const size_t i00 = (static_cast<size_t>(y0) * layer.width + static_cast<size_t>(x0)) * 4;
+                    const size_t i10 = (static_cast<size_t>(y0) * layer.width + static_cast<size_t>(x1)) * 4;
+                    const size_t i01 = (static_cast<size_t>(y1) * layer.width + static_cast<size_t>(x0)) * 4;
+                    const size_t i11 = (static_cast<size_t>(y1) * layer.width + static_cast<size_t>(x1)) * 4;
+                    const size_t dst_idx = (static_cast<size_t>(dy) * crop_w + static_cast<size_t>(dx)) * 4;
+
+                    for (int c = 0; c < 4; ++c) {
+                        const float top = layer.rgba_pixels[i00 + c] * (1.0f - tx) + layer.rgba_pixels[i10 + c] * tx;
+                        const float bot = layer.rgba_pixels[i01 + c] * (1.0f - tx) + layer.rgba_pixels[i11 + c] * tx;
+                        cropped[dst_idx + c] = static_cast<uint8_t>(std::clamp(std::lround(top * (1.0f - ty) + bot * ty), 0L, 255L));
+                    }
+                }
             }
         }
 
@@ -554,6 +604,9 @@ bool LayerStack::crop_all_layers(uint32_t crop_x, uint32_t crop_y, uint32_t crop
         layer.height = crop_h;
         layer.offset_x = 0.0f;
         layer.offset_y = 0.0f;
+        layer.scale_x = 1.0f;
+        layer.scale_y = 1.0f;
+        layer.rotation_deg = 0.0f;
         layer.rgba_pixels = std::move(cropped);
         layer.mark_dirty();
         if (device) {
@@ -687,7 +740,8 @@ ID3D11ShaderResourceView *LayerCompositor::composite_slice(
     uint32_t doc_w,
     uint32_t doc_h,
     DocumentLayer *const *layer_ptrs,
-    size_t count
+    size_t count,
+    const LayerFilterFn &layer_filter
 ) {
     if (!context || !m_device || !m_vs || !m_ps_blend || !m_cbuffer) return nullptr;
     if (!ensure_targets(doc_w, doc_h)) return nullptr;
@@ -752,6 +806,28 @@ ID3D11ShaderResourceView *LayerCompositor::composite_slice(
             context->Unmap(m_cbuffer.Get(), 0);
         }
 
+        ID3D11ShaderResourceView *layer_srv = layer->srv.Get();
+        if (layer_filter && !layer->effects.empty()) {
+            bool any_fx = false;
+            for (const auto &fx : layer->effects) {
+                if (fx.enabled) { any_fx = true; break; }
+            }
+            if (any_fx) {
+                if (ID3D11ShaderResourceView *filtered = layer_filter(*layer, layer_srv)) {
+                    layer_srv = filtered;
+                }
+                context->OMSetBlendState(nullptr, blend_factor, 0xFFFFFFFF);
+                context->OMSetDepthStencilState(nullptr, 0);
+                context->RSSetState(nullptr);
+                context->RSSetViewports(1, &vp);
+                context->IASetInputLayout(nullptr);
+                context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context->VSSetShader(m_vs.Get(), nullptr, 0);
+                context->PSSetShader(m_ps_blend.Get(), nullptr, 0);
+                context->PSSetSamplers(0, 1, samplers);
+            }
+        }
+
         ID3D11ShaderResourceView *backdrop_srv = src_is_a ? m_comp_srv_a.Get() : m_comp_srv_b.Get();
         ID3D11RenderTargetView *dst_rtv = src_is_a ? m_comp_rtv_b.Get() : m_comp_rtv_a.Get();
 
@@ -761,7 +837,7 @@ ID3D11ShaderResourceView *LayerCompositor::composite_slice(
         ID3D11Buffer *cbs[] = { m_cbuffer.Get() };
         context->PSSetConstantBuffers(0, 1, cbs);
 
-        ID3D11ShaderResourceView *srvs[2] = { backdrop_srv, layer->srv.Get() };
+        ID3D11ShaderResourceView *srvs[2] = { backdrop_srv, layer_srv };
         context->PSSetShaderResources(0, 2, srvs);
 
         context->Draw(3, 0);
@@ -781,14 +857,15 @@ ID3D11ShaderResourceView *LayerCompositor::composite_stack(
     ID3D11DeviceContext *context,
     uint32_t doc_w,
     uint32_t doc_h,
-    std::vector<DocumentLayer> &layers
+    std::vector<DocumentLayer> &layers,
+    const LayerFilterFn &layer_filter
 ) {
     std::vector<DocumentLayer *> ptrs;
     ptrs.reserve(layers.size());
     for (auto &layer : layers) {
         ptrs.push_back(&layer);
     }
-    return composite_slice(context, doc_w, doc_h, ptrs.data(), ptrs.size());
+    return composite_slice(context, doc_w, doc_h, ptrs.data(), ptrs.size(), layer_filter);
 }
 
 ID3D11ShaderResourceView *LayerCompositor::composite_pair(
@@ -796,10 +873,11 @@ ID3D11ShaderResourceView *LayerCompositor::composite_pair(
     uint32_t doc_w,
     uint32_t doc_h,
     DocumentLayer &bottom,
-    DocumentLayer &top
+    DocumentLayer &top,
+    const LayerFilterFn &layer_filter
 ) {
     DocumentLayer *ptrs[2] = { &bottom, &top };
-    return composite_slice(context, doc_w, doc_h, ptrs, 2);
+    return composite_slice(context, doc_w, doc_h, ptrs, 2, layer_filter);
 }
 
 bool LayerCompositor::readback_texture_rgba(

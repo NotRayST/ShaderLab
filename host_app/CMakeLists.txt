@@ -81,8 +81,6 @@ set(HOST_SOURCES
     src/GUI/gui_manager.cpp
     src/effect_pipeline.h
     src/effect_pipeline.cpp
-    src/reshade_addon_host.h
-    src/reshade_addon_host.cpp
     ${IMGUI_DIR}/imgui.cpp
     ${IMGUI_DIR}/imgui_draw.cpp
     ${IMGUI_DIR}/imgui_tables.cpp

@@ -99,6 +99,11 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
             break;
         }
 
+        if (!gui.m_status_msg.empty() && ImGui::GetTime() < gui.m_status_msg_until) {
+            badge(gui.m_status_msg_error ? ImVec4(0.98f, 0.42f, 0.42f, 1.0f) : ImVec4(0.45f, 0.90f, 0.58f, 1.0f),
+                  "%s", gui.m_status_msg.c_str());
+        }
+
         const float btn_area_w = 138.0f;
         const float right_pos = ImGui::GetWindowWidth() - btn_area_w;
         if (right_pos > ImGui::GetCursorPosX() + 10.0f) {

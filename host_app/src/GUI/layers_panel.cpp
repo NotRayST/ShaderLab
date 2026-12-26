@@ -117,8 +117,8 @@ bool render_layers_panel(
 
     const ImGuiStyle &style = ImGui::GetStyle();
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
-    if (!ImGui::BeginChild("##LayersPanel", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_AlwaysUseWindowPadding)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    if (!ImGui::BeginChild("##LayersPanel", ImVec2(0.0f, 0.0f), false)) {
         ImGui::EndChild();
         ImGui::PopStyleVar();
         gui.register_dom_last_item("layers_panel", "Layers", "panel");
@@ -130,7 +130,7 @@ bool render_layers_panel(
 
     // Header row: title + Up / Down reorder buttons
     ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(ImVec4(0.92f, 0.94f, 0.98f, 1.0f), "Layers");
+    ImGui::TextUnformatted("Layers");
     ImGui::SameLine();
     ImGui::TextDisabled("(%zu)", stack.layers.size());
 
@@ -264,7 +264,8 @@ bool render_layers_panel(
 
     // Scrollable layer list (stored bottom-to-top, displayed top-to-bottom like Photoshop)
     float bottom_bar_h = ImGui::GetFrameHeight() + style.ItemSpacing.y * 2.0f;
-    ImGui::BeginChild("##LayerListScroll", ImVec2(-1.0f, -bottom_bar_h), true);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyle().Colors[ImGuiCol_ChildBg]);
+    ImGui::BeginChild("##LayerListScroll", ImVec2(0.0f, -bottom_bar_h), true);
 
     if (stack.layers.empty()) {
         ImGui::PushTextWrapPos(0.0f);
@@ -386,24 +387,29 @@ bool render_layers_panel(
                 dl->PushClipRect(ImVec2(text_x, row_start.y), ImVec2(row_end.x - 4.0f, row_end.y), true);
                 ImU32 badge_col = layer.is_text_layer
                     ? IM_COL32(120, 195, 255, 255)
-                    : (layer.is_adjustment_layer ? IM_COL32(255, 196, 95, 255) : IM_COL32(165, 175, 190, 255));
+                    : (layer.is_adjustment_layer ? IM_COL32(255, 196, 95, 255) : ImGui::GetColorU32(ImGuiCol_TextDisabled));
                 float badge_w = ImGui::CalcTextSize(badge).x;
                 dl->AddText(ImVec2(text_x, row_start.y + 4.0f), badge_col, badge);
 
                 std::string disp_name = truncate_layer_name(layer.name, text_area_w - badge_w - 8.0f);
-                ImU32 name_col = layer.visible ? IM_COL32(236, 238, 242, 255) : IM_COL32(135, 138, 145, 255);
+                ImU32 name_col = layer.visible ? ImGui::GetColorU32(ImGuiCol_Text) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
                 dl->AddText(ImVec2(text_x + badge_w + 5.0f, row_start.y + 4.0f), name_col, disp_name.c_str());
 
+                bool has_fx = false;
+                for (const auto &efx : layer.effects) {
+                    if (efx.enabled) { has_fx = true; break; }
+                }
                 char sub_buf[96] = {};
                 std::snprintf(
                     sub_buf,
                     sizeof(sub_buf),
-                    "%s | %.0f%%%s",
+                    "%s | %.0f%%%s%s",
                     blend_mode_name(layer.blend_mode),
                     layer.opacity * 100.0f,
-                    (layer.lock_alpha || layer.lock_pixels || layer.lock_position) ? " [Locked]" : ""
+                    (layer.lock_alpha || layer.lock_pixels || layer.lock_position) ? " [Locked]" : "",
+                    has_fx ? " [FX]" : ""
                 );
-                dl->AddText(ImVec2(text_x, row_start.y + 20.0f), IM_COL32(150, 156, 168, 220), sub_buf);
+                dl->AddText(ImVec2(text_x, row_start.y + 20.0f), ImGui::GetColorU32(ImGuiCol_TextDisabled), sub_buf);
                 dl->PopClipRect();
             }
 
@@ -413,6 +419,7 @@ bool render_layers_panel(
         }
     }
     ImGui::EndChild();
+    ImGui::PopStyleColor();
 
     // Bottom action toolbar (5 buttons fitted dynamically to panel width)
     float toolbar_w = ImGui::GetContentRegionAvail().x;

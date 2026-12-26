@@ -1,5 +1,4 @@
 #include "hlsl_parser.h"
-#include "reshade_addon_host.h"
 #include "stb_image.h"
 #include "effect_preprocessor.hpp"
 #include "effect_parser.hpp"
@@ -4291,9 +4290,6 @@ bool parse_and_compile_reshade_official(
     pp.add_macro_definition("RESHADE_DEPTH_INPUT_Y_OFFSET", "0");
     pp.add_macro_definition("RESHADE_DEPTH_INPUT_X_PIXEL_OFFSET", "0");
     pp.add_macro_definition("RESHADE_DEPTH_INPUT_Y_PIXEL_OFFSET", "0");
-    for (const auto &kv : ReShadeAddonHost::get().get_preprocessor_definitions()) {
-        if (!kv.first.empty()) pp.add_macro_definition(kv.first, kv.second);
-    }
 
     auto add_inc_unique = [&](const std::filesystem::path &p) {
         std::error_code ec;

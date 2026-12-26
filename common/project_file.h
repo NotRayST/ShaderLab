@@ -75,6 +75,7 @@ struct SerializedLayerEntry {
     float shadow_offset_y = 2.0f;
     float shadow_blur = 3.0f;
     float shadow_color[4] = { 0.0f, 0.0f, 0.0f, 0.6f };
+    std::string effects_ini;
 };
 
 // returns true if filename ends with .shaderlab or .slab (case-insensitive)

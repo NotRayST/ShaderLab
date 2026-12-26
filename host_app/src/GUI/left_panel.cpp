@@ -1,6 +1,5 @@
 #include "left_panel.h"
 #include "gui_manager.h"
-#include "../reshade_addon_host.h"
 #include <imgui.h>
 #include <algorithm>
 
@@ -12,12 +11,34 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                             ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
     ImGui::Begin("##LeftShadersPanel", nullptr, flags);
 
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextUnformatted("SHADERS & EFFECTS");
     ImGui::PopTextWrapPos();
+    {
+        const float scope_w = (std::max)(40.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+        auto scope_btn = [&](const char *lbl, bool active, bool on_val) {
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+            }
+            if (ImGui::Button(lbl, ImVec2(scope_w, 20.0f))) {
+                gui.m_edit_layer_effects = on_val;
+                if (on_val && gui.m_layer_effects.empty() && !gui.m_effects.empty()) {
+                    gui.m_layer_effects = gui.m_effects;
+                    for (auto &e : gui.m_layer_effects) e.enabled = false;
+                }
+            }
+            if (active) ImGui::PopStyleColor(2);
+        };
+        scope_btn("Global##fx_scope_global", !gui.m_edit_layer_effects, false);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!gui.get_active_layer_view().valid);
+        scope_btn("Layer##fx_scope_layer", gui.m_edit_layer_effects, true);
+        ImGui::EndDisabled();
+    }
     ImGui::Separator();
 
     ImGui::SetNextItemWidth(-1.0f);
@@ -33,16 +54,17 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
 
     float btn_h = 24.0f;
     float spacing_y = ImGui::GetStyle().ItemSpacing.y;
-    auto &addon_host = shaderlab::ReShadeAddonHost::get();
-    const bool has_left_addons = addon_host.has_docked_addons(shaderlab::AddonDockTarget::LeftPanel);
-    float bottom_controls_h = btn_h * 2.0f + spacing_y + (has_left_addons ? 180.0f : 0.0f);
+    float bottom_controls_h = btn_h * 2.0f + spacing_y;
     ImGui::BeginChild("##EffectListRegion", ImVec2(-1.0f, -(bottom_controls_h + spacing_y)), true);
 
     std::string search_query = gui.m_search_buffer;
     std::transform(search_query.begin(), search_query.end(), search_query.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
 
-    for (size_t i = 0; i < gui.m_effects.size(); ++i) {
-        auto &fx = gui.m_effects[i];
+    auto &fx_list = gui.m_edit_layer_effects ? gui.m_layer_effects : gui.m_effects;
+    int &sel_idx = gui.m_edit_layer_effects ? gui.m_selected_layer_effect_idx : gui.m_selected_effect_idx;
+
+    for (size_t i = 0; i < fx_list.size(); ++i) {
+        auto &fx = fx_list[i];
 
         if (!search_query.empty()) {
             std::string lower_name = fx.name;
@@ -52,7 +74,7 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
 
         ImGui::PushID(static_cast<int>(i));
 
-        bool is_selected = (gui.m_selected_effect_idx == static_cast<int>(i));
+        bool is_selected = (sel_idx == static_cast<int>(i));
         float row_h = 28.0f;
         float avail_w = ImGui::GetContentRegionAvail().x;
         ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -87,6 +109,7 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
             fx.enabled = prev_enabled;
             gui.notify_before_edit((new_enabled ? "Enable " : "Disable ") + fx.name);
             fx.enabled = new_enabled;
+            if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
             gui.mark_active_document_dirty();
         }
         gui.register_dom_last_item("shader_checkbox_" + std::to_string(i), fx.name + " Checkbox", "checkbox", fx.enabled);
@@ -95,13 +118,14 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
         ImGui::SetCursorScreenPos(ImVec2(row_x + 30.0f, p0.y + 2.0f));
         float select_w = (std::max)(20.0f, row_w - 34.0f);
         if (ImGui::InvisibleButton("##select_area", ImVec2(select_w, row_h - 4.0f))) {
-            gui.m_selected_effect_idx = static_cast<int>(i);
+            sel_idx = static_cast<int>(i);
             gui.m_inspector_force_shaders = true;
         }
         gui.register_dom_last_item("shader_select_" + std::to_string(i), fx.name, "list_item", is_selected);
         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
             gui.notify_before_edit((fx.enabled ? "Disable " : "Enable ") + fx.name);
             fx.enabled = !fx.enabled;
+            if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
             gui.mark_active_document_dirty();
         }
 
@@ -128,15 +152,16 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
             display_name += "...";
         }
 
-        ImU32 text_col = is_selected ? IM_COL32(255, 255, 255, 255) :
-                         (fx.enabled ? IM_COL32(230, 230, 235, 255) : IM_COL32(145, 145, 150, 255));
+        ImU32 text_col = (is_selected || fx.enabled)
+            ? ImGui::GetColorU32(ImGuiCol_Text)
+            : ImGui::GetColorU32(ImGuiCol_TextDisabled);
         draw->AddText(ImVec2(row_x + 32.0f, text_y), text_col, display_name.c_str());
 
         if (show_badge) {
             float badge_h = 16.0f;
             float badge_y = p0.y + (row_h - badge_h) * 0.5f;
             float badge_x = row_x + row_w - badge_box_w - 4.0f;
-            draw->AddRectFilled(ImVec2(badge_x, badge_y), ImVec2(badge_x + badge_box_w, badge_y + badge_h), IM_COL32(22, 22, 26, 200), 3.0f);
+            draw->AddRectFilled(ImVec2(badge_x, badge_y), ImVec2(badge_x + badge_box_w, badge_y + badge_h), ImGui::GetColorU32(ImGuiCol_FrameBg), 3.0f);
             ImU32 badge_col = is_selected ? ImGui::GetColorU32(ImGuiCol_Text) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
             draw->AddText(ImVec2(badge_x + 5.0f, text_y), badge_col, badge.c_str());
         }
@@ -165,13 +190,14 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open and load a shader effect into pipeline");
 
     float btn_w = (std::max)(36.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f);
-    bool can_move_up = (gui.m_selected_effect_idx > 0 && gui.m_selected_effect_idx < static_cast<int>(gui.m_effects.size()));
+    bool can_move_up = (sel_idx > 0 && sel_idx < static_cast<int>(fx_list.size()));
     if (!can_move_up) ImGui::BeginDisabled();
     if (ImGui::Button("Up##move_up", ImVec2(btn_w, btn_h))) {
         if (can_move_up) {
             gui.notify_before_edit("Move Shader Up");
-            std::swap(gui.m_effects[gui.m_selected_effect_idx], gui.m_effects[gui.m_selected_effect_idx - 1]);
-            gui.m_selected_effect_idx--;
+            std::swap(fx_list[sel_idx], fx_list[sel_idx - 1]);
+            sel_idx--;
+            if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
             gui.mark_active_document_dirty();
         }
     }
@@ -181,13 +207,14 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
 
     ImGui::SameLine();
 
-    bool can_move_down = (gui.m_selected_effect_idx >= 0 && gui.m_selected_effect_idx + 1 < static_cast<int>(gui.m_effects.size()));
+    bool can_move_down = (sel_idx >= 0 && sel_idx + 1 < static_cast<int>(fx_list.size()));
     if (!can_move_down) ImGui::BeginDisabled();
     if (ImGui::Button("Down##move_down", ImVec2(btn_w, btn_h))) {
         if (can_move_down) {
             gui.notify_before_edit("Move Shader Down");
-            std::swap(gui.m_effects[gui.m_selected_effect_idx], gui.m_effects[gui.m_selected_effect_idx + 1]);
-            gui.m_selected_effect_idx++;
+            std::swap(fx_list[sel_idx], fx_list[sel_idx + 1]);
+            sel_idx++;
+            if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
             gui.mark_active_document_dirty();
         }
     }
@@ -197,29 +224,22 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
 
     ImGui::SameLine();
 
-    bool can_remove = (gui.m_selected_effect_idx >= 0 && gui.m_selected_effect_idx < static_cast<int>(gui.m_effects.size()));
+    bool can_remove = (sel_idx >= 0 && sel_idx < static_cast<int>(fx_list.size()));
     if (!can_remove) ImGui::BeginDisabled();
     if (ImGui::Button("Remove##remove_shader", ImVec2(btn_w, btn_h))) {
         if (can_remove) {
-            gui.notify_before_edit("Remove " + gui.m_effects[gui.m_selected_effect_idx].name);
-            gui.m_effects.erase(gui.m_effects.begin() + gui.m_selected_effect_idx);
-            if (gui.m_selected_effect_idx >= static_cast<int>(gui.m_effects.size())) {
-                gui.m_selected_effect_idx = static_cast<int>(gui.m_effects.size()) - 1;
+            gui.notify_before_edit("Remove " + fx_list[sel_idx].name);
+            fx_list.erase(fx_list.begin() + sel_idx);
+            if (sel_idx >= static_cast<int>(fx_list.size())) {
+                sel_idx = static_cast<int>(fx_list.size()) - 1;
             }
+            if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
             gui.mark_active_document_dirty();
         }
     }
     gui.register_dom_last_item("btn_remove_shader", "Remove Shader", "button", false, can_remove);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remove selected shader from effect pipeline");
     if (!can_remove) ImGui::EndDisabled();
-
-    if (has_left_addons) {
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::BeginChild("##LeftDockedAddons", ImVec2(-1.0f, -1.0f), false);
-        addon_host.render_docked_addons(shaderlab::AddonDockTarget::LeftPanel);
-        ImGui::EndChild();
-    }
 
     ImDrawList *draw = ImGui::GetWindowDrawList();
     draw->AddLine(ImVec2(left_offset + panel_width - 0.5f, top_offset),

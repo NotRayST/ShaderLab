@@ -349,6 +349,14 @@ public:
         return true;
     }
 
+    bool pop_set_layer_scale_request(float &out_sx, float &out_sy) {
+        if (!m_has_pending_layer_scale) return false;
+        m_has_pending_layer_scale = false;
+        out_sx = m_pending_scale_x;
+        out_sy = m_pending_scale_y;
+        return true;
+    }
+
     bool pop_center_layer_request() {
         const bool req = m_req_center_layer;
         m_req_center_layer = false;
@@ -414,6 +422,12 @@ public:
         m_inpaint_is_busy = is_busy;
     }
     const std::string &get_inpaint_status_text() const { return m_inpaint_status_text; }
+
+    void set_status_message(const std::string &msg, bool is_error = false, float duration_sec = 5.0f) {
+        m_status_msg = msg;
+        m_status_msg_error = is_error;
+        m_status_msg_until = ImGui::GetTime() + static_cast<double>(duration_sec);
+    }
     bool is_inpaint_busy() const { return m_inpaint_is_busy; }
     void set_inpaint_busy(bool busy) { m_inpaint_is_busy = busy; }
 
@@ -538,6 +552,29 @@ public:
     int get_selected_effect_idx() const { return m_selected_effect_idx; }
     void set_selected_effect_idx(int idx) { m_selected_effect_idx = idx; }
 
+    void sync_active_layer_effects(uint32_t layer_id, const std::vector<ShaderLabEffect> &fx) {
+        if (m_layer_effects_dirty) return;
+        if (layer_id != m_synced_layer_fx_id || (fx.empty() && m_layer_effects.empty() && !m_effects.empty())) {
+            m_synced_layer_fx_id = layer_id;
+            if (fx.empty() && !m_effects.empty()) {
+                m_layer_effects = m_effects;
+                for (auto &e : m_layer_effects) e.enabled = false;
+            } else {
+                m_layer_effects = fx;
+            }
+            if (m_selected_layer_effect_idx >= static_cast<int>(m_layer_effects.size())) {
+                m_selected_layer_effect_idx = m_layer_effects.empty() ? -1 : 0;
+            }
+        }
+    }
+
+    bool pop_layer_effects_update(std::vector<ShaderLabEffect> &out_fx) {
+        if (!m_layer_effects_dirty) return false;
+        m_layer_effects_dirty = false;
+        out_fx = m_layer_effects;
+        return true;
+    }
+
     bool pop_add_shader_request(std::wstring &out_path) {
         if (!m_req_add_shader) return false;
         m_req_add_shader = false;
@@ -592,6 +629,7 @@ public:
 
     std::function<void(float dx, float dy)> on_move_layer_delta;
     std::function<void(float abs_x, float abs_y)> on_set_layer_offset;
+    std::function<void(float sx, float sy)> on_set_layer_scale;
     std::function<void()> on_center_layer;
     std::function<void(int x, int y, int w, int h)> on_crop_document;
     std::function<void(float angle_deg, bool constrain_scale)> on_rotate_apply;
@@ -618,6 +656,8 @@ private:
 
     void screen_to_doc_px(float sx, float sy, float &out_dx, float &out_dy) const;
     int hit_test_crop_handle(float sx, float sy) const;
+    int hit_test_move_handle(float sx, float sy) const;
+    void get_active_layer_corners_doc(ImVec2 corners[4]) const;
     void apply_rotation_delta(float new_angle_deg, const std::string &action = "Rotate", const std::string &coalesce_key = {});
     void nudge_active_layer(float dx, float dy, const std::string &coalesce_key = {});
 
@@ -682,6 +722,15 @@ private:
     bool m_has_pending_abs_offset = false;
     float m_pending_abs_offset_x = 0.0f;
     float m_pending_abs_offset_y = 0.0f;
+    bool m_has_pending_layer_scale = false;
+    float m_pending_scale_x = 1.0f;
+    float m_pending_scale_y = 1.0f;
+    int m_move_active_handle = -1;
+    float m_move_scale_start_sx = 1.0f;
+    float m_move_scale_start_sy = 1.0f;
+    float m_move_scale_start_ox = 0.0f;
+    float m_move_scale_start_oy = 0.0f;
+    ImVec2 m_move_scale_start_doc = { 0.0f, 0.0f };
     bool m_req_center_layer = false;
 
     // Raster Alpha Eraser state (Feature #12)
@@ -743,6 +792,9 @@ private:
 
     bool m_req_inpaint = false;
     std::string m_inpaint_status_text;
+    std::string m_status_msg;
+    bool m_status_msg_error = false;
+    double m_status_msg_until = 0.0;
     bool m_inpaint_is_busy = false;
     std::vector<SimMouseEvent> m_sim_mouse_queue;
     bool m_sim_mouse_down_prev = false;
@@ -751,6 +803,11 @@ private:
     int m_right_panel_tab = 0;
     std::vector<ShaderLabEffect> m_effects;
     int m_selected_effect_idx = 0;
+    bool m_edit_layer_effects = false;
+    std::vector<ShaderLabEffect> m_layer_effects;
+    int m_selected_layer_effect_idx = 0;
+    bool m_layer_effects_dirty = false;
+    uint32_t m_synced_layer_fx_id = 0;
     char m_search_buffer[128] = {};
     char m_param_search_buffer[128] = {};
     bool m_inspector_show_errors = false;
@@ -786,6 +843,7 @@ private:
         bool popup_open = false;
         bool in_client = false;
         int crop_handle = -1;
+        int move_handle = -1;
     };
 
     bool has_loaded_image() const { return m_last_img_w > 0 && m_last_img_h > 0; }

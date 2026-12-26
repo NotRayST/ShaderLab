@@ -23,7 +23,6 @@ using CustomUI = gui::GuiManager;
 using ShaderLabEffect = gui::ShaderLabEffect;
 using ShaderLabUniform = gui::ShaderLabUniform;
 #include "effect_pipeline.h"
-#include "reshade_addon_host.h"
 #include "../../common/ipc_protocol.h"
 #include "../../common/depth_chunk.h"
 #include "../../common/depth_file.h"
@@ -699,13 +698,6 @@ static int run_app(int argc, wchar_t **argv) {
         ~AsyncShaderScanState() { stop(); }
     } async_shader_scan;
     async_shader_scan.start();
-    shaderlab::ReShadeAddonHost::get().initialize(gfx.get_hwnd(), gfx.get_device(), gfx.get_context(), &custom_ui);
-    shaderlab::ReShadeAddonHost::get().set_reload_callback([&]() {
-        custom_ui.request_reload_shaders();
-    });
-    if (exe_file_path[0] != L'\0') {
-        shaderlab::ReShadeAddonHost::get().scan_and_load_addons(fs::path(exe_file_path).parent_path());
-    }
     gfx.add_input_hook(CustomUI::input_hook, &custom_ui);
     EraseTool::get().set_stage_callback(on_erase_stage_changed);
 
@@ -1302,13 +1294,26 @@ static int run_app(int argc, wchar_t **argv) {
     };
 
     auto render_doc_composite_srv = [&](AppDocument &tdoc, float frame_dt) -> ID3D11ShaderResourceView * {
+        auto layer_filter = [&](DocumentLayer &layer, ID3D11ShaderResourceView *src_srv) -> ID3D11ShaderResourceView * {
+            if (custom_ui.is_master_bypass_active() || layer.effects.empty() || !src_srv) return src_srv;
+            return pipeline.process(
+                gfx.get_context(),
+                src_srv,
+                layer.width,
+                layer.height,
+                layer.effects,
+                nullptr,
+                frame_dt
+            );
+        };
         ID3D11ShaderResourceView *base_srv = tdoc.image.srv.Get();
         if (!tdoc.layer_stack.layers.empty() && tdoc.layer_stack.doc_width > 0 && tdoc.layer_stack.doc_height > 0) {
             if (auto *comp = layer_compositor.composite_stack(
                     gfx.get_context(),
                     tdoc.layer_stack.doc_width,
                     tdoc.layer_stack.doc_height,
-                    tdoc.layer_stack.layers)) {
+                    tdoc.layer_stack.layers,
+                    layer_filter)) {
                 base_srv = comp;
             }
         }
@@ -1395,6 +1400,10 @@ static int run_app(int argc, wchar_t **argv) {
                 entry.shadow_offset_x = layer.shadow_offset_x;
                 entry.shadow_offset_y = layer.shadow_offset_y;
                 entry.shadow_blur = layer.shadow_blur;
+            }
+            if (!layer.effects.empty()) {
+                auto ini_bytes = lifecycle_ops::serialize_effects_to_preset_ini(layer.effects);
+                entry.effects_ini.assign(ini_bytes.begin(), ini_bytes.end());
             }
             serialized_layers.push_back(std::move(entry));
         }
@@ -1774,9 +1783,6 @@ static int run_app(int argc, wchar_t **argv) {
                     }
                 }
             }
-            if (async_shader_scan.finished_event.exchange(false)) {
-                shaderlab::ReShadeAddonHost::get().dispatch_reloaded_effects();
-            }
         }
         if (control_block) {
             if (control_block->export_state == ExportState::Idle && control_block->view_transform_version != last_synced_xform_ver) {
@@ -2048,8 +2054,27 @@ static int run_app(int argc, wchar_t **argv) {
                 control_block->dropped_file_y = drop_y;
                 control_block->dropped_file_counter++;
 
-                wcsncpy_s(control_block->preview_path, kMaxPathW, dropped_file.c_str(), _TRUNCATE);
-                control_block->preview_counter++;
+                RECT client_rc = {};
+                GetClientRect(gfx.get_hwnd(), &client_rc);
+                const int client_w = (std::max)(1L, client_rc.right - client_rc.left);
+                const bool drop_on_right = (drop_x >= (client_w / 2));
+                const bool has_active_doc = (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size()));
+
+                if (!project_file::is_project_file(dropped_file) && drop_on_right && has_active_doc) {
+                    auto &doc = app_documents[active_doc_idx];
+                    push_doc_undo(doc, "Drop Image Layer");
+                    std::wstring drop_err;
+                    if (doc.layer_stack.import_image_layer(dropped_file, gfx.get_device(), &drop_err) >= 0) {
+                        doc.is_dirty = true;
+                        sync_tabs_to_ui();
+                        custom_ui.set_status_message("Added layer from drop", false, 3.0f);
+                    } else {
+                        custom_ui.set_status_message("Drop layer failed", true, 5.0f);
+                    }
+                } else {
+                    wcsncpy_s(control_block->preview_path, kMaxPathW, dropped_file.c_str(), _TRUNCATE);
+                    control_block->preview_counter++;
+                }
             }
         }
 
@@ -2110,6 +2135,12 @@ static int run_app(int argc, wchar_t **argv) {
                                             dl.lock_pixels = se.lock_pixels;
                                             dl.lock_position = se.lock_position;
                                             dl.is_text_layer = (se.type == 1);
+                                            if (!se.effects_ini.empty()) {
+                                                dl.effects = default_effects;
+                                                for (auto &efx : dl.effects) efx.enabled = false;
+                                                std::vector<uint8_t> ini_bytes(se.effects_ini.begin(), se.effects_ini.end());
+                                                lifecycle_ops::deserialize_effects_from_preset_ini(ini_bytes, dl.effects);
+                                            }
                                             if (!se.png_bytes.empty()) {
                                                 lifecycle_ops::decode_png_bytes_to_rgba(se.png_bytes, dl.rgba_pixels, dl.width, dl.height);
                                             }
@@ -2889,7 +2920,6 @@ static int run_app(int argc, wchar_t **argv) {
                     if (control_block) s_last_export_img_as = control_block->request_export_image_as;
                     do_export_image(active_doc_idx, true, req_path);
                 }
-                shaderlab::ReShadeAddonHost::get().set_viewport_size(gfx.get_render_width(), gfx.get_render_height());
                 CustomUI::NewBlankImageRequest blank_req;
                 if (custom_ui.pop_new_blank_image_request(blank_req)) {
                     const uint32_t bw = (std::max)(16u, blank_req.width);
@@ -3009,6 +3039,17 @@ static int run_app(int argc, wchar_t **argv) {
                 }
                 custom_ui.set_active_layer_view(lview);
                 custom_ui.set_text_caret_preview(tpreview);
+                if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    auto &doc = app_documents[active_doc_idx];
+                    if (auto *al = doc.layer_stack.active_layer()) {
+                        std::vector<gui::ShaderLabEffect> updated_fx;
+                        if (custom_ui.pop_layer_effects_update(updated_fx)) {
+                            al->effects = std::move(updated_fx);
+                            doc.is_dirty = true;
+                        }
+                        custom_ui.sync_active_layer_effects(al->id, al->effects);
+                    }
+                }
             }
 
             // Canvas Tools: Rotate & Horizon / Flip / Move / Raster Undo-Redo / Crop
@@ -3078,6 +3119,18 @@ static int run_app(int argc, wchar_t **argv) {
                     if (auto *al = doc.layer_stack.active_layer(); al && !al->lock_position) {
                         al->offset_x = abs_ox;
                         al->offset_y = abs_oy;
+                        doc.is_dirty = true;
+                        sync_tabs_to_ui();
+                    }
+                }
+
+                float abs_sx = 1.0f, abs_sy = 1.0f;
+                if (custom_ui.pop_set_layer_scale_request(abs_sx, abs_sy) &&
+                    active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    auto &doc = app_documents[active_doc_idx];
+                    if (auto *al = doc.layer_stack.active_layer(); al && !al->lock_position) {
+                        al->scale_x = abs_sx;
+                        al->scale_y = abs_sy;
                         doc.is_dirty = true;
                         sync_tabs_to_ui();
                     }
@@ -3590,11 +3643,24 @@ static int run_app(int argc, wchar_t **argv) {
                 if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
                     auto &doc = app_documents[active_doc_idx];
                     if (!doc.layer_stack.layers.empty() && doc.layer_stack.doc_width > 0 && doc.layer_stack.doc_height > 0) {
+                        auto layer_filter = [&](DocumentLayer &layer, ID3D11ShaderResourceView *src_srv) -> ID3D11ShaderResourceView * {
+                            if (custom_ui.is_master_bypass_active() || layer.effects.empty() || !src_srv) return src_srv;
+                            return pipeline.process(
+                                gfx.get_context(),
+                                src_srv,
+                                layer.width,
+                                layer.height,
+                                layer.effects,
+                                nullptr,
+                                dt
+                            );
+                        };
                         if (auto *cs = layer_compositor.composite_stack(
                                 gfx.get_context(),
                                 doc.layer_stack.doc_width,
                                 doc.layer_stack.doc_height,
-                                doc.layer_stack.layers)) {
+                                doc.layer_stack.layers,
+                                layer_filter)) {
                             comp_srv = cs;
                         }
                     }
@@ -3726,6 +3792,17 @@ static int run_app(int argc, wchar_t **argv) {
                 }
                 custom_ui.set_active_layer_view(lview);
                 custom_ui.set_text_caret_preview(tpreview);
+                if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    auto &doc = app_documents[active_doc_idx];
+                    if (auto *al = doc.layer_stack.active_layer()) {
+                        std::vector<gui::ShaderLabEffect> updated_fx;
+                        if (custom_ui.pop_layer_effects_update(updated_fx)) {
+                            al->effects = std::move(updated_fx);
+                            doc.is_dirty = true;
+                        }
+                        custom_ui.sync_active_layer_effects(al->id, al->effects);
+                    }
+                }
             }
 
             custom_ui.begin_frame();
@@ -3772,7 +3849,6 @@ static int run_app(int argc, wchar_t **argv) {
     shaderlab::TextToolEngine::get().shutdown();
     layer_compositor.shutdown();
     pipeline.shutdown();
-    shaderlab::ReShadeAddonHost::get().shutdown();
     custom_ui.shutdown();
     std::wcout << L"[Host] Shutting down host application.\n";
     control_block->host_flags = 0;

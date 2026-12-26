@@ -128,21 +128,17 @@ void render_center_canvas(GuiManager &gui, float left_offset, float top_offset,
         // 2. Move Tool layer bounding box + 8 transform handles (Feature #8)
         if (gui.m_active_tool == ActiveTool::Move && gui.m_show_layer_bounds) {
             const auto &lv = gui.get_active_layer_view();
-            const float lx0 = lv.offset_x;
-            const float ly0 = lv.offset_y;
-            const float lw = (lv.valid && lv.width > 0) ? static_cast<float>(lv.width) : fw;
-            const float lh = (lv.valid && lv.height > 0) ? static_cast<float>(lv.height) : fh;
-            const float lx1 = lx0 + lw;
-            const float ly1 = ly0 + lh;
+            ImVec2 dc[4];
+            gui.get_active_layer_corners_doc(dc);
 
-            const ImVec2 q_tl = proj.doc_to_screen(lx0, ly0);
-            const ImVec2 q_tr = proj.doc_to_screen(lx1, ly0);
-            const ImVec2 q_br = proj.doc_to_screen(lx1, ly1);
-            const ImVec2 q_bl = proj.doc_to_screen(lx0, ly1);
-            const ImVec2 q_tm = proj.doc_to_screen((lx0 + lx1) * 0.5f, ly0);
-            const ImVec2 q_rm = proj.doc_to_screen(lx1, (ly0 + ly1) * 0.5f);
-            const ImVec2 q_bm = proj.doc_to_screen((lx0 + lx1) * 0.5f, ly1);
-            const ImVec2 q_lm = proj.doc_to_screen(lx0, (ly0 + ly1) * 0.5f);
+            const ImVec2 q_tl = proj.doc_to_screen(dc[0].x, dc[0].y);
+            const ImVec2 q_tr = proj.doc_to_screen(dc[1].x, dc[1].y);
+            const ImVec2 q_br = proj.doc_to_screen(dc[2].x, dc[2].y);
+            const ImVec2 q_bl = proj.doc_to_screen(dc[3].x, dc[3].y);
+            const ImVec2 q_tm((q_tl.x + q_tr.x) * 0.5f, (q_tl.y + q_tr.y) * 0.5f);
+            const ImVec2 q_rm((q_tr.x + q_br.x) * 0.5f, (q_tr.y + q_br.y) * 0.5f);
+            const ImVec2 q_bm((q_br.x + q_bl.x) * 0.5f, (q_br.y + q_bl.y) * 0.5f);
+            const ImVec2 q_lm((q_bl.x + q_tl.x) * 0.5f, (q_bl.y + q_tl.y) * 0.5f);
 
             const ImU32 cyan = lv.lock_position ? IM_COL32(235, 130, 80, 220) : IM_COL32(60, 215, 240, 235);
             bg->AddQuad(q_tl, q_tr, q_br, q_bl, cyan, 1.5f);

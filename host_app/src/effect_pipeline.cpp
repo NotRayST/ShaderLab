@@ -1,5 +1,4 @@
 #include "effect_pipeline.h"
-#include "reshade_addon_host.h"
 #include <d3dcompiler.h>
 #include <algorithm>
 #include <cctype>
@@ -675,9 +674,6 @@ int EffectPipeline::scan_and_load_shaders(
             std::fwrite(msg.data(), 1, msg.size(), stderr);
         }
     }
-    if (loaded > 0) {
-        shaderlab::ReShadeAddonHost::get().dispatch_reloaded_effects();
-    }
     return loaded;
 }
 
@@ -1163,7 +1159,6 @@ ID3D11ShaderResourceView *EffectPipeline::process(
     ID3D11ShaderResourceView *current_srv = input_srv;
     bool use_a = true;
 
-    shaderlab::ReShadeAddonHost::get().dispatch_begin_effects(context, nullptr);
 
     for (const auto &eff : effects) {
         if (!eff.enabled) continue;
@@ -1274,7 +1269,6 @@ ID3D11ShaderResourceView *EffectPipeline::process(
         use_a = !use_a;
     }
 
-    shaderlab::ReShadeAddonHost::get().dispatch_finish_effects(context, nullptr);
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     return current_srv;
 }

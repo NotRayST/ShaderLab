@@ -330,7 +330,8 @@ static std::string build_layers_json(
         ss << "      \"shadow_r\": " << L.shadow_color[0] << ",\n";
         ss << "      \"shadow_g\": " << L.shadow_color[1] << ",\n";
         ss << "      \"shadow_b\": " << L.shadow_color[2] << ",\n";
-        ss << "      \"shadow_a\": " << L.shadow_color[3] << "\n";
+        ss << "      \"shadow_a\": " << L.shadow_color[3] << ",\n";
+        ss << "      \"effects_ini\": \"" << json_escape_str(L.effects_ini) << "\"\n";
         ss << "    }" << ((i + 1 < layers.size()) ? "," : "") << "\n";
     }
     ss << "  ]\n}\n";
@@ -436,6 +437,7 @@ static void parse_layers_json(
         L.shadow_color[1] = parse_float_field(obj, "shadow_g", 0.0f);
         L.shadow_color[2] = parse_float_field(obj, "shadow_b", 0.0f);
         L.shadow_color[3] = parse_float_field(obj, "shadow_a", 0.6f);
+        L.effects_ini = parse_string_field(obj, "effects_ini");
 
         std::string png_entry = parse_string_field(obj, "png_entry");
         if (!png_entry.empty()) {

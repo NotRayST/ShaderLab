@@ -2,7 +2,6 @@
 #include "gui_manager.h"
 #include "theme.h"
 #include "../erase_tool.h"
-#include "../reshade_addon_host.h"
 #include <filesystem>
 #include <imgui.h>
 
@@ -238,52 +237,6 @@ void render_menu_bar(GuiManager &gui) {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Toggle Side Panels", "Tab", &gui.m_hide_panels)) {}
-            ImGui::EndMenu();
-        }
-
-        if (ImGui::BeginMenu("Extensions")) {
-            auto &addon_host = shaderlab::ReShadeAddonHost::get();
-            if (ImGui::MenuItem("Add Extension...")) {
-                std::wstring path;
-                if (open_file_dialog(
-                        gui.m_hwnd,
-                        L"ReShade Addons (*.addon;*.addon64;*.dll)\0*.addon;*.addon64;*.dll\0All Files (*.*)\0*.*\0",
-                        path)) {
-                    size_t prev_ov_count = addon_host.get_overlays().size();
-                    std::string err;
-                    if (addon_host.load_addon_from_path(std::filesystem::path(path), &err)) {
-                        auto &ovs = addon_host.get_overlays();
-                        for (size_t k = prev_ov_count; k < ovs.size(); ++k) {
-                            ovs[k].open = true;
-                        }
-                    }
-                }
-            }
-            if (ImGui::MenuItem("Rescan Addons Folder")) {
-                wchar_t exe_buf[MAX_PATH] = {};
-                if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
-                    size_t prev_ov_count = addon_host.get_overlays().size();
-                    addon_host.scan_and_load_addons(std::filesystem::path(exe_buf).parent_path());
-                    auto &ovs = addon_host.get_overlays();
-                    for (size_t k = prev_ov_count; k < ovs.size(); ++k) {
-                        ovs[k].open = true;
-                    }
-                }
-            }
-            ImGui::Separator();
-
-            auto &overlays = addon_host.get_overlays();
-            if (overlays.empty()) {
-                ImGui::TextDisabled("No ReShade extensions loaded");
-            } else {
-                for (size_t i = 0; i < overlays.size(); ++i) {
-                    auto &ov = overlays[i];
-                    std::string item_label = ov.title + "##ext_" + std::to_string(i);
-                    if (ImGui::MenuItem(item_label.c_str(), nullptr, ov.open)) {
-                        ov.open = !ov.open;
-                    }
-                }
-            }
             ImGui::EndMenu();
         }
 
