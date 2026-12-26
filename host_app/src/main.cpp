@@ -1181,8 +1181,10 @@ static int run_app(int argc, wchar_t **argv) {
         return true;
     };
 
-    auto close_document = [&](int idx, bool force = false) {
-        if (idx < 0 || idx >= static_cast<int>(app_documents.size())) return;
+    std::function<bool(int, bool, const std::wstring &)> do_save_project_fn;
+
+    auto close_document = [&](int idx, bool force = false) -> bool {
+        if (idx < 0 || idx >= static_cast<int>(app_documents.size())) return false;
         save_active_doc_state(active_doc_idx);
         auto &doc = app_documents[idx];
         if (!force && doc.is_dirty) {
@@ -1190,14 +1192,11 @@ static int run_app(int argc, wchar_t **argv) {
             std::wstring prompt = L"Document \"" + name + L"\" has unsaved changes.\n\nDo you want to save before closing?";
             int res = MessageBoxW(gfx.get_hwnd(), prompt.c_str(), L"ShaderLab - Unsaved Changes", MB_YESNOCANCEL | MB_ICONWARNING);
             if (res == IDCANCEL) {
-                return;
+                return false;
             }
             if (res == IDYES) {
-                std::wstring save_p;
-                if (gui::save_file_dialog(gfx.get_hwnd(), L"PNG Image (*.png)\0*.png\0JPEG Image (*.jpg)\0*.jpg\0All Files (*.*)\0*.*\0", L"png", save_p)) {
-                    BackbufferDump::capture_to_file(gfx, save_p.c_str(), gfx.get_render_width(), gfx.get_render_height());
-                } else {
-                    return; // user cancelled save dialog
+                if (!do_save_project_fn || !do_save_project_fn(idx, false, L"")) {
+                    return false;
                 }
             }
         }
@@ -1224,6 +1223,7 @@ static int run_app(int argc, wchar_t **argv) {
             custom_ui.select_tab(active_doc_idx);
         }
         sync_tabs_to_ui();
+        return true;
     };
 
     auto close_other_documents = [&](int keep_idx) {
@@ -1231,7 +1231,7 @@ static int run_app(int argc, wchar_t **argv) {
         save_active_doc_state(active_doc_idx);
         for (int i = static_cast<int>(app_documents.size()) - 1; i >= 0; --i) {
             if (i == keep_idx) continue;
-            close_document(i, false);
+            if (!close_document(i, false)) return;
             if (i < keep_idx) keep_idx--;
         }
     };
@@ -1239,7 +1239,7 @@ static int run_app(int argc, wchar_t **argv) {
     auto close_all_documents = [&]() {
         save_active_doc_state(active_doc_idx);
         for (int i = static_cast<int>(app_documents.size()) - 1; i >= 0; --i) {
-            close_document(i, false);
+            if (!close_document(i, false)) return;
         }
     };
 
@@ -1455,6 +1455,7 @@ static int run_app(int argc, wchar_t **argv) {
         set_host_status(control_block, L"Saved project: " + fs::path(proj_path).filename().wstring());
         return true;
     };
+    do_save_project_fn = do_save_project;
 
     auto do_export_image = [&](int doc_idx, bool force_export_as, const std::wstring &explicit_path = L"") -> bool {
         if (doc_idx < 0 || doc_idx >= static_cast<int>(app_documents.size())) return false;
