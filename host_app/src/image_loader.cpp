@@ -161,20 +161,54 @@ bool ImageLoader::load_from_file(ID3D11Device *device, const wchar_t *path, Load
     }
 
     // last resort: google pixel / android camera depth embedded in jpeg xmp
-    std::string_view s((char*)buffer.data(), buffer.size());
-    size_t dp = s.find("Semantic=\"Depth"), ls = (dp != s.npos) ? s.rfind("Length=\"", dp) : s.npos;
-    if (!depth_loaded && ls != s.npos) {
-        size_t dlen = std::stoull(std::string(s.substr(ls + 8, 16))), after = 0, p = s.find("/>", dp);
-        while ((p = s.find("Length=\"", p)) < s.find("</x:xmpmeta>", dp)) { after += std::stoull(std::string(s.substr(p + 8, 16))); p += 8; }
-        int dw, dh;
-        if (stbi_uc *px = stbi_load_from_memory(buffer.data() + buffer.size() - after - dlen, (int)dlen, &dw, &dh, 0, 1)) {
-            linear_floats.assign(px, px + (depth_w = dw) * (depth_h = dh));
-            for (float &v : linear_floats) v /= 255.0f;
-            depth_loaded = true; stbi_image_free(px);
+    std::string_view s(reinterpret_cast<const char *>(buffer.data()), buffer.size());
+    size_t dp = s.find("Semantic=\"Depth");
+    size_t ls = (dp != s.npos) ? s.rfind("Length=\"", dp) : s.npos;
+    if (!depth_loaded && ls != s.npos && ls + 8 < s.size()) {
+        auto parse_xmp_len = [&](size_t pos) -> size_t {
+            if (pos == s.npos || pos >= s.size()) return 0;
+            size_t end_q = s.find('"', pos);
+            if (end_q == s.npos || end_q <= pos || end_q - pos > 20) return 0;
+            size_t val = 0;
+            for (size_t i = pos; i < end_q; ++i) {
+                char c = s[i];
+                if (c < '0' || c > '9') return 0;
+                if (val > (SIZE_MAX / 10)) return 0;
+                val = val * 10 + static_cast<size_t>(c - '0');
+            }
+            return val;
+        };
+        size_t dlen = parse_xmp_len(ls + 8);
+        size_t after = 0;
+        size_t p = s.find("/>", dp);
+        size_t xmp_end = s.find("</x:xmpmeta>", dp);
+        while (p != s.npos && xmp_end != s.npos && p < xmp_end) {
+            size_t lp = s.find("Length=\"", p);
+            if (lp == s.npos || lp >= xmp_end) break;
+            size_t add = parse_xmp_len(lp + 8);
+            if (add > buffer.size() || after > buffer.size() - add) { after = buffer.size(); break; }
+            after += add;
+            p = lp + 8;
+        }
+        if (dlen > 0 && dlen <= buffer.size() && after <= buffer.size() - dlen && dlen <= static_cast<size_t>(INT_MAX)) {
+            int dw = 0, dh = 0;
+            const size_t offset = buffer.size() - after - dlen;
+            if (stbi_uc *px = stbi_load_from_memory(buffer.data() + offset, static_cast<int>(dlen), &dw, &dh, 0, 1)) {
+                if (dw > 0 && dh > 0 && dw <= 16384 && dh <= 16384) {
+                    depth_w = static_cast<uint32_t>(dw);
+                    depth_h = static_cast<uint32_t>(dh);
+                    const size_t count = static_cast<size_t>(depth_w) * static_cast<size_t>(depth_h);
+                    linear_floats.resize(count);
+                    for (size_t i = 0; i < count; ++i) linear_floats[i] = px[i] / 255.0f;
+                    depth_loaded = true;
+                }
+                stbi_image_free(px);
+            }
         }
     }
 
-    if (depth_loaded && depth_w > 0 && depth_h > 0 && linear_floats.size() == depth_w * depth_h) {
+    if (depth_loaded && depth_w > 0 && depth_h > 0 && depth_w <= 16384 && depth_h <= 16384 &&
+        linear_floats.size() == static_cast<size_t>(depth_w) * static_cast<size_t>(depth_h)) {
         float min_d = 1.0f, max_d = 0.0f;
         depth_file::sanitize_and_analyze(linear_floats.data(), linear_floats.size(), is_flat, min_d, max_d);
 

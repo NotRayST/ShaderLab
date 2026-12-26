@@ -541,18 +541,33 @@ bool write_rgba_image_file(
         fs::create_directories(p.parent_path(), ec);
     }
 
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    // Write atomically via sibling temp file so a failed export never truncates an existing file.
+    fs::path tmp_p = p;
+    tmp_p += L"." + std::to_wstring(GetCurrentProcessId()) + L".export.tmp";
+
+    std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return false;
 
     const std::wstring ext = to_lower_wcopy(p.extension().wstring());
     int ok = 0;
 
     if (ext == L".jpg" || ext == L".jpeg") {
-        // Composite transparent pixels cleanly onto white/dark? Preserve RGB directly for RGBA->JPEG.
+        // Composite RGBA onto black background into 3-channel RGB for clean JPEG output.
+        std::vector<uint8_t> rgb(static_cast<size_t>(width) * height * 3);
+        const size_t px_count = static_cast<size_t>(width) * height;
+        for (size_t i = 0; i < px_count; ++i) {
+            const uint32_t r = rgba[i * 4 + 0];
+            const uint32_t g = rgba[i * 4 + 1];
+            const uint32_t b = rgba[i * 4 + 2];
+            const uint32_t a = rgba[i * 4 + 3];
+            rgb[i * 3 + 0] = static_cast<uint8_t>((r * a + 127) / 255);
+            rgb[i * 3 + 1] = static_cast<uint8_t>((g * a + 127) / 255);
+            rgb[i * 3 + 2] = static_cast<uint8_t>((b * a + 127) / 255);
+        }
         const int q = std::clamp(jpeg_quality, 1, 100);
         ok = stbi_write_jpg_to_func(
             stb_stream_write_cb, &out,
-            static_cast<int>(width), static_cast<int>(height), 4, rgba, q
+            static_cast<int>(width), static_cast<int>(height), 3, rgb.data(), q
         );
     } else if (ext == L".tga") {
         ok = stbi_write_tga_to_func(
@@ -574,7 +589,17 @@ bool write_rgba_image_file(
     }
 
     out.flush();
-    return (ok != 0) && out.good();
+    bool good = (ok != 0) && out.good();
+    out.close();
+    if (!good) {
+        fs::remove(tmp_p, ec);
+        return false;
+    }
+    if (!MoveFileExW(tmp_p.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(tmp_p, ec);
+        return false;
+    }
+    return true;
 }
 
 bool execute_save_project_archive(

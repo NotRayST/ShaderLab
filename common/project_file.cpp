@@ -1,5 +1,6 @@
 #include "project_file.h"
 #include "../third_party/miniz/miniz.h"
+#include <windows.h>
 
 #include <fstream>
 #include <sstream>
@@ -550,16 +551,12 @@ static bool write_zip_archive(
         return false;
     }
 
-    fs::rename(tmp_p, proj_p, ec);
-    if (ec) {
-        fs::remove(proj_p, ec);
-        ec.clear();
-        fs::rename(tmp_p, proj_p, ec);
-        if (ec) {
-            fs::remove(tmp_p, ec);
-            out_error = L"Failed to finalize project file: " + project_path;
-            return false;
-        }
+    // Atomic replace: never delete the existing target before replacement succeeds.
+    if (!MoveFileExW(tmp_p.c_str(), proj_p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DWORD err = GetLastError();
+        fs::remove(tmp_p, ec);
+        out_error = L"Failed to finalize project file (error " + std::to_wstring(err) + L"): " + project_path;
+        return false;
     }
 
     return true;
@@ -594,8 +591,12 @@ static bool save_project_common(
     std::vector<uint8_t> depth_bytes;
     if (depth_state.has_depth && !depth_state.depth_sidecar_path.empty()) {
         fs::path depth_p(depth_state.depth_sidecar_path);
-        if (fs::exists(depth_p)) {
-            read_entire_file(depth_p, depth_bytes);
+        std::error_code dec;
+        if (fs::exists(depth_p, dec)) {
+            if (!read_entire_file(depth_p, depth_bytes)) {
+                out_error = L"Could not read depth sidecar: " + depth_state.depth_sidecar_path;
+                return false;
+            }
         }
     }
 
@@ -780,11 +781,31 @@ bool load_project_v2(
                 in.seekg(ch.local_header_offset, std::ios::beg);
                 ZipLocalHeader lh;
                 in.read(reinterpret_cast<char *>(&lh), sizeof(lh));
-                if (lh.signature == 0x04034b50) {
-                    in.seekg(lh.name_len + lh.extra_len, std::ios::cur);
+                if (in.gcount() == sizeof(lh) && lh.signature == 0x04034b50) {
+                    if (lh.compression != 0 || ch.compression != 0) {
+                        out_error = L"Unsupported compressed .shaderlab entry: " + std::wstring(fname.begin(), fname.end());
+                        return false;
+                    }
+                    std::streamoff data_off = static_cast<std::streamoff>(ch.local_header_offset) +
+                        static_cast<std::streamoff>(sizeof(lh)) + lh.name_len + lh.extra_len;
+                    if (lh.uncomp_size != ch.uncomp_size || data_off < 0 ||
+                        data_off + static_cast<std::streamoff>(lh.uncomp_size) > file_size ||
+                        lh.uncomp_size > 256u * 1024u * 1024u) {
+                        out_error = L"Corrupt .shaderlab metadata entry size";
+                        return false;
+                    }
+                    in.seekg(data_off, std::ios::beg);
                     std::string buf(lh.uncomp_size, '\0');
                     if (lh.uncomp_size > 0) {
                         in.read(&buf[0], lh.uncomp_size);
+                        if (in.gcount() != static_cast<std::streamsize>(lh.uncomp_size)) {
+                            out_error = L"Truncated .shaderlab metadata entry";
+                            return false;
+                        }
+                        if (mz_crc32(0, reinterpret_cast<const mz_uint8 *>(buf.data()), buf.size()) != ch.crc32) {
+                            out_error = L"Corrupt .shaderlab metadata entry (CRC mismatch)";
+                            return false;
+                        }
                     }
                     if (fname == "manifest.json") {
                         manifest_str = std::move(buf);
@@ -797,7 +818,10 @@ bool load_project_v2(
         in.seekg(next_cd, std::ios::beg);
     }
 
-    if (!manifest_str.empty()) {
+    if (manifest_str.empty()) {
+        out_error = L"Invalid .shaderlab file: missing manifest.json";
+        return false;
+    }
         std::string fmt = parse_string_field(manifest_str, "format_version");
         if (!fmt.empty()) out_manifest.format_version = fmt;
         out_manifest.original_image_name = parse_string_field(manifest_str, "original_image_name");
@@ -815,7 +839,6 @@ bool load_project_v2(
         out_manifest.view.lock_rot = parse_bool_field(manifest_str, "lock_rot", false);
         out_manifest.depth.has_depth = parse_bool_field(manifest_str, "has_depth", false);
         out_manifest.depth.far_plane = parse_float_field(manifest_str, "far_plane", 1000.0f);
-    }
 
     // Pass 2: extract disk sidecars and read layer PNG payloads into memory.
     in.seekg(eocd.central_dir_offset, std::ios::beg);
@@ -842,15 +865,34 @@ bool load_project_v2(
         in.seekg(ch.local_header_offset, std::ios::beg);
         ZipLocalHeader lh;
         in.read(reinterpret_cast<char *>(&lh), sizeof(lh));
-        if (lh.signature != 0x04034b50) {
+        if (in.gcount() != sizeof(lh) || lh.signature != 0x04034b50) {
             in.seekg(next_cd, std::ios::beg);
             continue;
         }
-        in.seekg(lh.name_len + lh.extra_len, std::ios::cur);
+        if (lh.compression != 0 || ch.compression != 0) {
+            out_error = L"Unsupported compressed .shaderlab entry: " + std::wstring(fname.begin(), fname.end());
+            return false;
+        }
+        std::streamoff data_off = static_cast<std::streamoff>(ch.local_header_offset) +
+            static_cast<std::streamoff>(sizeof(lh)) + lh.name_len + lh.extra_len;
+        if (lh.uncomp_size != ch.uncomp_size || data_off < 0 ||
+            data_off + static_cast<std::streamoff>(lh.uncomp_size) > file_size) {
+            out_error = L"Corrupt .shaderlab entry size: " + std::wstring(fname.begin(), fname.end());
+            return false;
+        }
+        in.seekg(data_off, std::ios::beg);
 
         std::vector<uint8_t> payload(lh.uncomp_size);
         if (lh.uncomp_size > 0) {
             in.read(reinterpret_cast<char *>(payload.data()), lh.uncomp_size);
+            if (in.gcount() != static_cast<std::streamsize>(lh.uncomp_size)) {
+                out_error = L"Truncated .shaderlab entry: " + std::wstring(fname.begin(), fname.end());
+                return false;
+            }
+            if (mz_crc32(0, payload.data(), payload.size()) != ch.crc32) {
+                out_error = L"Corrupt .shaderlab entry (CRC mismatch): " + std::wstring(fname.begin(), fname.end());
+                return false;
+            }
         }
 
         if (fname == "layers.json") {
