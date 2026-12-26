@@ -4047,6 +4047,8 @@ bool CompiledEffectRuntime::ensure_custom_rts(ID3D11Device *device, uint32_t mai
         auto &rt = *rt_ptr;
         if (!rt.spec.source_file.empty()) {
             if (rt.srv && rt.is_static_texture) continue;
+            if (rt.static_texture_attempted) continue;
+            rt.static_texture_attempted = true;
             std::filesystem::path tex_path = find_reshade_texture_file(rt.spec.source_file, rt.spec.shader_dir);
             if (!tex_path.empty()) {
                 std::ifstream in(tex_path, std::ios::binary | std::ios::ate);

@@ -56,7 +56,8 @@ public:
         float img_w,
         float img_h,
         float far_plane,
-        bool is_preview = false
+        bool is_preview = false,
+        bool invert_depth = false
     );
 
     // reshade depth preview blit for human eyes (depth peek), displays depth linearized identically to DisplayDepth.fx
@@ -68,7 +69,8 @@ public:
         float canvas_h,
         float img_w,
         float img_h,
-        float far_plane
+        float far_plane,
+        bool invert_depth = false
     );
 
 private:

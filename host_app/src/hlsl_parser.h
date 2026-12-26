@@ -105,6 +105,7 @@ struct CustomRenderTarget {
     uint32_t cur_height = 0;
     uint32_t cur_depth = 1;
     bool is_static_texture = false;
+    bool static_texture_attempted = false;
 };
 
 struct ReflectedCBuffer {

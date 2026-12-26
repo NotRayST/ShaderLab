@@ -494,6 +494,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                             if (ImGui::InvisibleButton("##rst_param", ImVec2(18.0f, fh)) && !is_def) {
                                 gui.notify_before_edit("Reset " + (u.label.empty() ? u.name : u.label));
                                 u.reset_to_default();
+                                if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
                                 gui.mark_active_document_dirty();
                             }
                             bool rst_hov = ImGui::IsItemHovered();
@@ -873,8 +874,6 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             ImGui::Spacing();
             if (ImGui::Button("Reset Rotation", ImVec2(-1.0f, 24.0f))) {
                 gui.apply_rotation_delta(0.0f, "Reset Rotation");
-                gui.m_horizon_state.flip_horizontal = false;
-                gui.m_horizon_state.flip_vertical = false;
             }
             gui.register_dom_last_item("rot_btn_reset", "Reset", "button", false, true);
 
@@ -949,7 +948,10 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         } else if (gui.m_active_tool == ActiveTool::Split) {
             ImGui::TextUnformatted("Divider Position");
             ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("##split_pos", &gui.m_before_after_split, -1.0f, 1.0f, "%.2f");
+            float split_pct = (0.5f + gui.m_before_after_split) * 100.0f;
+            if (ImGui::SliderFloat("##split_pos", &split_pct, 5.0f, 95.0f, "%.0f%%")) {
+                gui.m_before_after_split = std::clamp(split_pct / 100.0f - 0.5f, -0.45f, 0.45f);
+            }
             if (ImGui::Button("Center Divider", ImVec2(-1.0f, 24.0f))) {
                 gui.m_before_after_split = 0.0f;
             }

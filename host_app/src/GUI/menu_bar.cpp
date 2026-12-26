@@ -125,10 +125,6 @@ void render_menu_bar(GuiManager &gui) {
                 gui.clear_erase_strokes();
                 gui.m_req_clear_mask = true;
             }
-            ImGui::Separator();
-            if (ImGui::MenuItem("Reset View", "Home")) {
-                gui.m_req_reset_view = true;
-            }
             ImGui::EndMenu();
         } else {
             gui.m_dom.register_item("menu_edit_undo", "Undo", "menu_item", ImVec2(0.0f, 0.0f), ImVec2(0.0f, 0.0f), false, gui.can_undo());
@@ -142,8 +138,6 @@ void render_menu_bar(GuiManager &gui) {
 
             ImGui::Separator();
             if (ImGui::MenuItem("Invert Depth Buffer", nullptr, &gui.m_depth_invert)) {}
-            ImGui::Separator();
-            if (ImGui::MenuItem("Hide Side Panels", "Tab", &gui.m_hide_panels)) {}
             ImGui::Separator();
             if (ImGui::MenuItem("Preferences...", "Ctrl+,")) {
                 gui.open_prefs_modal();
@@ -201,11 +195,7 @@ void render_menu_bar(GuiManager &gui) {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Reload All Shaders", "F5")) {
-                gui.notify_before_edit("Reload All Shaders");
                 gui.m_req_reload_shaders = true;
-                gui.m_effects.clear();
-                add_sample_effects(gui.m_effects);
-                gui.m_selected_effect_idx = 0;
             }
             ImGui::EndMenu();
         }
@@ -226,6 +216,9 @@ void render_menu_bar(GuiManager &gui) {
             }
             if (ImGui::MenuItem("Zoom 200%", "Ctrl+2")) {
                 gui.m_req_200_view = true;
+            }
+            if (ImGui::MenuItem("Reset View", "Home")) {
+                gui.m_req_reset_view = true;
             }
             ImGui::Separator();
             bool split_active = (gui.m_active_tool == ActiveTool::Split);

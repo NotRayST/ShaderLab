@@ -18,6 +18,7 @@
 
 #include "../../third_party/stb/stb_image.h"
 #include "../../third_party/stb/stb_image_write.h"
+#include "../../third_party/miniz/miniz.h"
 
 namespace fs = std::filesystem;
 
@@ -1451,7 +1452,11 @@ bool DepthManager::trigger_depth_estimate(
             }
 
             CloseHandle(hReadPipe);
-            WaitForSingleObject(pi.hProcess, 120000); // 2 minute timeout
+            if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_TIMEOUT) { // 2 minute timeout
+                log(2, "Python depth inference timed out after 120s; terminating process");
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 3000);
+            }
 
             DWORD exit_code = 1;
             GetExitCodeProcess(pi.hProcess, &exit_code);
@@ -1693,13 +1698,69 @@ bool DepthManager::export_depth(
     std::string out_u8 = wide_to_utf8(output_path.c_str());
 
     if (as_16bit_png) {
-        std::vector<uint8_t> u8_buf(dw * dh);
-        for (size_t i = 0; i < linear_floats.size(); ++i) {
-            float v = std::clamp(linear_floats[i], 0.0f, 1.0f);
-            u8_buf[i] = static_cast<uint8_t>(v * 255.0f + 0.5f);
+        // Encode genuine 16-bit big-endian grayscale PNG (color type 0, bit depth 16).
+        const size_t row_bytes = 1 + static_cast<size_t>(dw) * 2;
+        std::vector<uint8_t> raw(row_bytes * dh, 0);
+        for (uint32_t y = 0; y < dh; ++y) {
+            uint8_t *row = raw.data() + static_cast<size_t>(y) * row_bytes;
+            row[0] = 0; // filter None
+            for (uint32_t x = 0; x < dw; ++x) {
+                float f = linear_floats[static_cast<size_t>(y) * dw + x];
+                float v = std::isfinite(f) ? std::clamp(f, 0.0f, 1.0f) : 0.0f;
+                uint16_t q = static_cast<uint16_t>(v * 65535.0f + 0.5f);
+                row[1 + x * 2] = static_cast<uint8_t>((q >> 8) & 0xFF);
+                row[2 + x * 2] = static_cast<uint8_t>(q & 0xFF);
+            }
         }
-        if (!stbi_write_png(out_u8.c_str(), dw, dh, 1, u8_buf.data(), dw)) {
-            out_error = "Failed to write PNG file";
+        // Write standard PNG chunks via miniz deflate.
+        mz_ulong comp_cap = mz_compressBound(static_cast<mz_ulong>(raw.size()));
+        std::vector<uint8_t> zbuf(comp_cap);
+        mz_ulong comp_len = comp_cap;
+        if (mz_compress2(zbuf.data(), &comp_len, raw.data(), static_cast<mz_ulong>(raw.size()), 6) != MZ_OK) {
+            out_error = "Failed to compress 16-bit PNG depth data";
+            return false;
+        }
+        zbuf.resize(comp_len);
+        std::vector<uint8_t> raw_png;
+        auto push_be32 = [](std::vector<uint8_t> &v, uint32_t x) {
+            v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+            v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+            v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+            v.push_back(static_cast<uint8_t>(x & 0xFF));
+        };
+        auto push_chunk = [&](const char type[4], const uint8_t *data, size_t len) {
+            push_be32(raw_png, static_cast<uint32_t>(len));
+            size_t tpos = raw_png.size();
+            raw_png.insert(raw_png.end(), type, type + 4);
+            if (len > 0) raw_png.insert(raw_png.end(), data, data + len);
+            mz_uint32 crc = mz_crc32(0, raw_png.data() + tpos, 4 + len);
+            push_be32(raw_png, static_cast<uint32_t>(crc));
+        };
+        static const uint8_t sig[8] = { 0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A };
+        raw_png.insert(raw_png.end(), sig, sig + 8);
+        uint8_t ihdr[13] = {
+            static_cast<uint8_t>((dw >> 24) & 0xFF), static_cast<uint8_t>((dw >> 16) & 0xFF),
+            static_cast<uint8_t>((dw >> 8) & 0xFF), static_cast<uint8_t>(dw & 0xFF),
+            static_cast<uint8_t>((dh >> 24) & 0xFF), static_cast<uint8_t>((dh >> 16) & 0xFF),
+            static_cast<uint8_t>((dh >> 8) & 0xFF), static_cast<uint8_t>(dh & 0xFF),
+            16, 0, 0, 0, 0
+        };
+        push_chunk("IHDR", ihdr, sizeof(ihdr));
+        push_chunk("IDAT", zbuf.data(), zbuf.size());
+        push_chunk("IEND", nullptr, 0);
+        std::wstring tmp_p = output_path + L".tmp";
+        std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            out_error = "Failed to open PNG output file";
+            return false;
+        }
+        out.write(reinterpret_cast<const char *>(raw_png.data()), raw_png.size());
+        out.flush();
+        bool ok = out.good();
+        out.close();
+        if (!ok || !MoveFileExW(tmp_p.c_str(), output_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmp_p.c_str());
+            out_error = "Failed to write 16-bit PNG file";
             return false;
         }
     } else {

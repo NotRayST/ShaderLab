@@ -1,5 +1,6 @@
 #include "depth_file.h"
 #include "../third_party/miniz/miniz.h"
+#include <windows.h>
 #include <fstream>
 #include <cmath>
 #include <algorithm>
@@ -71,7 +72,8 @@ bool write_sidecar(
             uint32_t row_start = y * width;
             uint16_t prev = 0;
             for (uint32_t x = 0; x < width; ++x) {
-                float v = std::clamp(linear_depth[row_start + x], 0.0f, 1.0f);
+                float raw = linear_depth[row_start + x];
+                float v = std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
                 uint16_t curr = static_cast<uint16_t>(v * 65535.0f + 0.5f);
                 u16_buf[row_start + x] = static_cast<uint16_t>(static_cast<uint32_t>(curr) - static_cast<uint32_t>(prev));
                 prev = curr;
@@ -86,7 +88,8 @@ bool write_sidecar(
             uint32_t row_start = y * width;
             uint8_t prev = 0;
             for (uint32_t x = 0; x < width; ++x) {
-                float v = std::clamp(linear_depth[row_start + x], 0.0f, 1.0f);
+                float raw = linear_depth[row_start + x];
+                float v = std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
                 uint8_t curr = static_cast<uint8_t>(v * 255.0f + 0.5f);
                 u8_buf[row_start + x] = static_cast<uint8_t>(static_cast<uint32_t>(curr) - static_cast<uint32_t>(prev));
                 prev = curr;
@@ -96,7 +99,8 @@ bool write_sidecar(
     } else if (header.encoding == 3) {
         u8_buf.assign(raw_bytes, 0);
         for (size_t i = 0; i < count; ++i) {
-            float v = std::clamp(linear_depth[i], 0.0f, 1.0f);
+            float raw = linear_depth[i];
+            float v = std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
             uint8_t q = static_cast<uint8_t>(v * 15.0f + 0.5f) & 0x0F;
             if (i % 2 == 0) {
                 u8_buf[i / 2] |= (q << 4);
@@ -136,7 +140,9 @@ bool write_sidecar(
     mz_uint32 crc = mz_crc32(0, reinterpret_cast<const mz_uint8 *>(&out_header), sizeof(out_header));
     crc = mz_crc32(crc, compressed_data.data(), compressed_data.size());
 
-    std::ofstream out(path, std::ios::binary);
+    // Write atomically via unique sibling temp file.
+    std::string tmp_path = path + ".tmp";
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         error = "Failed to open output file: " + path;
         return false;
@@ -145,9 +151,18 @@ bool write_sidecar(
     out.write(reinterpret_cast<const char *>(&out_header), sizeof(out_header));
     out.write(reinterpret_cast<const char *>(compressed_data.data()), compressed_data.size());
     out.write(reinterpret_cast<const char *>(&crc), sizeof(crc));
+    out.flush();
+    bool ok = out.good();
+    out.close();
 
-    if (!out.good()) {
+    if (!ok) {
+        std::remove(tmp_path.c_str());
         error = "Failed to write complete sidecar file";
+        return false;
+    }
+    if (!MoveFileExA(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::remove(tmp_path.c_str());
+        error = "Failed to finalize sidecar file";
         return false;
     }
 
@@ -178,8 +193,22 @@ bool read_sidecar(
         return false;
     }
 
-    if (in_header.compressed_byte_size == 0 || in_header.raw_byte_size == 0) {
+    if (in_header.compressed_byte_size == 0 || in_header.raw_byte_size == 0 ||
+        in_header.width == 0 || in_header.height == 0 ||
+        in_header.width > 16384u || in_header.height > 16384u) {
         error = "Invalid sidecar payload dimensions";
+        return false;
+    }
+
+    const size_t expected_count = static_cast<size_t>(in_header.width) * static_cast<size_t>(in_header.height);
+    size_t expected_raw = 0;
+    if (in_header.encoding == 1) expected_raw = expected_count * sizeof(uint16_t);
+    else if (in_header.encoding == 2) expected_raw = expected_count;
+    else if (in_header.encoding == 3) expected_raw = (expected_count + 1) / 2;
+    else expected_raw = expected_count * sizeof(float);
+
+    if (in_header.raw_byte_size != expected_raw || in_header.compressed_byte_size > 256u * 1024u * 1024u) {
+        error = "Sidecar payload size mismatch or exceeds limit";
         return false;
     }
 
@@ -224,9 +253,9 @@ bool read_sidecar(
         linear_depth.resize(count);
         uint32_t width = in_header.width;
         uint32_t height = in_header.height;
-        if (width > 0 && height > 0 && width * height == count) {
+        if (width > 0 && height > 0 && static_cast<size_t>(width) * height == count) {
             for (uint32_t y = 0; y < height; ++y) {
-                uint32_t row_start = y * width;
+                size_t row_start = static_cast<size_t>(y) * width;
                 uint16_t running = 0;
                 for (uint32_t x = 0; x < width; ++x) {
                     running = static_cast<uint16_t>(static_cast<uint32_t>(running) + static_cast<uint32_t>(u16_data[row_start + x]));
@@ -254,9 +283,9 @@ bool read_sidecar(
         linear_depth.resize(count);
         uint32_t width = in_header.width;
         uint32_t height = in_header.height;
-        if (width > 0 && height > 0 && width * height == count) {
+        if (width > 0 && height > 0 && static_cast<size_t>(width) * height == count) {
             for (uint32_t y = 0; y < height; ++y) {
-                uint32_t row_start = y * width;
+                size_t row_start = static_cast<size_t>(y) * width;
                 uint8_t running = 0;
                 for (uint32_t x = 0; x < width; ++x) {
                     running = static_cast<uint8_t>(static_cast<uint32_t>(running) + static_cast<uint32_t>(u8_data[row_start + x]));
@@ -302,6 +331,9 @@ bool read_sidecar(
             error = "Decompression failed";
             return false;
         }
+        bool flat_unused = false;
+        float min_u = 0.0f, max_u = 0.0f;
+        sanitize_and_analyze(linear_depth.data(), linear_depth.size(), flat_unused, min_u, max_u);
     }
 
     return true;

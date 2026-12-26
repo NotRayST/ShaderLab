@@ -106,7 +106,7 @@ public:
     void set_right_split_ratio(float ratio) { m_right_split_ratio = std::clamp(ratio, 0.20f, 0.80f); }
 
     bool is_depth_peek_active() const {
-        return (m_active_tool == ActiveTool::Depth && m_depth_peek) || m_live_depth_peek || m_depth_key_held;
+        return m_has_depth && (m_live_depth_peek || m_depth_key_held);
     }
     void set_depth_peek_active(bool p) { m_live_depth_peek = p; }
     bool is_live_depth_peek() const { return m_live_depth_peek; }
@@ -505,12 +505,6 @@ public:
         if (m_req_duplicate_tab < 0) return false;
         out_tab_idx = m_req_duplicate_tab;
         m_req_duplicate_tab = -1;
-        return true;
-    }
-
-    bool pop_new_tab_request() {
-        if (!m_req_new_tab) return false;
-        m_req_new_tab = false;
         return true;
     }
 

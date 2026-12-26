@@ -119,12 +119,6 @@ bool GuiManager::initialize(HWND hwnd, ID3D11Device *device, ID3D11DeviceContext
         return false;
     }
 
-    add_sample_effects(m_effects);
-    // Feature #3: No shader toggled on by default at launch
-    for (auto &fx : m_effects) {
-        fx.enabled = false;
-    }
-
     m_initialized = true;
     return true;
 }
@@ -686,11 +680,6 @@ void GuiManager::apply_cursor_for_state(const CursorHitState &hit) {
             default: SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); m_active_cursor_name = "sizeall"; return;
             }
         }
-        if (m_active_tool == ActiveTool::Move && false) {
-            SetCursor(LoadCursor(nullptr, IDC_SIZEALL));
-            m_active_cursor_name = "sizeall";
-            return;
-        }
         if (m_active_tool == ActiveTool::Rotate) {
             SetCursor(LoadCursor(nullptr, IDC_CROSS));
             m_active_cursor_name = "cross";
@@ -978,17 +967,20 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
             } else if ((wParam == VK_OEM_MINUS || wParam == VK_SUBTRACT) && ctrl) {
                 self->m_req_zoom_out = true;
                 return true;
+            } else if (wParam == 'W' && ctrl && !alt) {
+                self->request_close_active_tab();
+                return true;
+            } else if (wParam == VK_TAB && ctrl && !alt) {
+                self->request_cycle_tab(shift ? -1 : 1);
+                return true;
+            } else if (wParam == VK_F11 && !ctrl && !alt) {
+                self->vp_handle_input(msg, wParam, lParam);
+                return true;
             } else if (wParam == VK_F1) {
                 self->m_show_shortcuts_dialog = true;
                 return true;
             } else if (wParam == VK_F5) {
                 self->m_req_reload_shaders = true;
-                self->m_effects.clear();
-                add_sample_effects(self->m_effects);
-                for (auto &fx : self->m_effects) {
-                    fx.enabled = false;
-                }
-                self->m_selected_effect_idx = 0;
                 return true;
             } else if (wParam == VK_OEM_4) {
                 self->m_erase_radius = (std::max)(2.0f, self->m_erase_radius - 4.0f);
@@ -1625,12 +1617,18 @@ bool GuiManager::want_capture_keyboard() const {
 
 float GuiManager::get_left_panel_width(uint32_t screen_w) const {
     if (m_hide_panels) return 0.0f;
-    return (std::min)(m_left_panel_width, static_cast<float>(screen_w) * 0.45f);
+    const float max_side_budget = (std::max)(0.0f, static_cast<float>(screen_w) - get_toolbar_width() - 320.0f);
+    const float share = max_side_budget * (m_left_panel_width / (std::max)(1.0f, m_left_panel_width + m_right_panel_width));
+    const float cap = (std::min)(static_cast<float>(screen_w) * 0.45f, share);
+    return (std::min)(m_left_panel_width, (std::max)(160.0f, cap));
 }
 
 float GuiManager::get_right_panel_width(uint32_t screen_w) const {
     if (m_hide_panels) return 0.0f;
-    return (std::min)(m_right_panel_width, static_cast<float>(screen_w) * 0.45f);
+    const float max_side_budget = (std::max)(0.0f, static_cast<float>(screen_w) - get_toolbar_width() - 320.0f);
+    const float share = max_side_budget * (m_right_panel_width / (std::max)(1.0f, m_left_panel_width + m_right_panel_width));
+    const float cap = (std::min)(static_cast<float>(screen_w) * 0.45f, share);
+    return (std::min)(m_right_panel_width, (std::max)(180.0f, cap));
 }
 
 float GuiManager::get_menu_bar_height() const {
@@ -2119,9 +2117,6 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         ImGui::InputInt("##new_img_h", &s_new_h, 0, 0);
         ImGui::EndGroup();
 
-        s_new_w = std::clamp(s_new_w, 16, 16384);
-        s_new_h = std::clamp(s_new_h, 16, 16384);
-
         if (ImGui::SmallButton("1920x1080")) { s_new_w = 1920; s_new_h = 1080; }
         ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::SmallButton("2560x1440")) { s_new_w = 2560; s_new_h = 1440; }
@@ -2144,7 +2139,9 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         ImGui::Separator();
         ImGui::Spacing();
 
-        if (ImGui::Button("Create", ImVec2(half_w, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
+        if (ImGui::Button("Create", ImVec2(half_w, 26.0f)) || (ImGui::IsKeyPressed(ImGuiKey_Enter) && !ImGui::IsAnyItemActive())) {
+            s_new_w = std::clamp(s_new_w, 16, 16384);
+            s_new_h = std::clamp(s_new_h, 16, 16384);
             m_new_blank_image_req.name = (s_new_name[0] != '\0') ? std::string(s_new_name) : "Untitled";
             m_new_blank_image_req.width = static_cast<uint32_t>(s_new_w);
             m_new_blank_image_req.height = static_cast<uint32_t>(s_new_h);
@@ -2197,15 +2194,16 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         m_show_about_dialog = false;
     }
 
-    if (ImGui::BeginPopupModal("About ShaderLab", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    bool about_open = true;
+    if (ImGui::BeginPopupModal("About ShaderLab", &about_open, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushTextWrapPos(280.0f);
-        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "ShaderLab Studio v2.0");
-        ImGui::TextDisabled("Realtime Shader, Layer & Depth Compositing Studio");
+        ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "ShaderLab v0.05");
+        ImGui::TextDisabled("Realtime Shader, Layer & Depth Compositing");
         ImGui::Separator();
         ImGui::TextWrapped("High-performance D3D11 layer & shader workbench for ReShade FX, HLSL, Unity, and Godot shaders with neural inpainting, upscaling, and depth estimation.");
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
-        if (ImGui::Button("Close", ImVec2(-1.0f, 26.0f))) {
+        if (ImGui::Button("Close", ImVec2(-1.0f, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -2216,12 +2214,13 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         m_show_shortcuts_dialog = false;
     }
 
-    if (ImGui::BeginPopupModal("Keyboard Shortcuts", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    bool shortcuts_open = true;
+    if (ImGui::BeginPopupModal("Keyboard Shortcuts", &shortcuts_open, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushTextWrapPos(380.0f);
         ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "Keyboard Shortcuts Reference");
         ImGui::Separator();
         ImGui::TextUnformatted("Tools:");
-        ImGui::BulletText("V: Move Layer Tool");
+        ImGui::BulletText("V: Move Layer Tool (Arrows: nudge, Shift+Drag: constrain)");
         ImGui::BulletText("H: Hand / Pan Tool");
         ImGui::BulletText("R: Rotate & Horizon Align Tool");
         ImGui::BulletText("C: Crop Tool");
@@ -2234,22 +2233,30 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         ImGui::BulletText("\\: Master Bypass");
         ImGui::BulletText("Tab: Show / Hide Side Panels");
         ImGui::Spacing();
-        ImGui::TextUnformatted("Project & View:");
+        ImGui::TextUnformatted("Project, Edit & View:");
+        ImGui::BulletText("Ctrl + N: New Blank Image");
         ImGui::BulletText("Ctrl + O: Open Image / Project");
         ImGui::BulletText("Ctrl + S / Ctrl+Shift+S: Save / Save As (.shaderlab)");
         ImGui::BulletText("Ctrl + E / Ctrl+Shift+E: Export / Export As Image");
+        ImGui::BulletText("Ctrl + W / Middle-Click: Close Tab");
+        ImGui::BulletText("Ctrl + Tab / Ctrl+Shift+Tab: Next / Previous Tab");
+        ImGui::BulletText("Ctrl + Z / Ctrl + Y: Undo / Redo");
         ImGui::BulletText("Ctrl + ,: Preferences");
         ImGui::BulletText("Space + Drag: Hand Pan");
         ImGui::BulletText("Ctrl + 0 / 1 / 2: Fit / 100% / 200%");
+        ImGui::BulletText("Ctrl + + / Ctrl + -: Zoom In / Out");
+        ImGui::BulletText("Home: Reset View");
+        ImGui::BulletText("F1: Keyboard Shortcuts | F5: Reload Shaders | F11: Fullscreen");
         ImGui::BulletText("[ / ]: Decrease / Increase Brush Size");
         ImGui::BulletText("Right-Click / Alt: Subtract AI Inpaint Mask");
         ImGui::BulletText("Enter: Apply Crop / Run AI Inpaint");
-        ImGui::BulletText("Esc: Cancel Crop / Clear Mask / Hand Tool");
+        ImGui::BulletText("Esc: Cancel Crop / Clear Mask / Close Modal");
+        ImGui::BulletText("Alt + F4: Exit");
         ImGui::PopTextWrapPos();
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-        if (ImGui::Button("Close", ImVec2(-1.0f, 26.0f))) {
+        if (ImGui::Button("Close", ImVec2(-1.0f, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

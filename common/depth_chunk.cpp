@@ -1,5 +1,7 @@
 #include "depth_chunk.h"
 #include "../third_party/miniz/miniz.h"
+#include <windows.h>
+#include <cmath>
 #include <fstream>
 #include <cstring>
 #include <algorithm>
@@ -274,8 +276,9 @@ bool splice_sldp_bytes(
 {
     out_png.clear();
 
-    if (!in_png || in_size < 32 || !depth_floats || count == 0) {
-        out_error = "Invalid parameters for splice_sldp_bytes";
+    static const uint8_t kPngSig[8] = { 0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A };
+    if (!in_png || in_size < 32 || !depth_floats || count == 0 || std::memcmp(in_png, kPngSig, 8) != 0) {
+        out_error = "Invalid parameters or PNG signature for splice_sldp_bytes";
         return false;
     }
 
@@ -308,7 +311,8 @@ bool splice_sldp_bytes(
             uint32_t row_start = y * width;
             uint16_t prev = 0;
             for (uint32_t x = 0; x < width; ++x) {
-                float v = std::clamp(depth_floats[row_start + x], 0.0f, 1.0f);
+                float raw = depth_floats[row_start + x];
+                float v = std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
                 uint16_t curr = static_cast<uint16_t>(v * 65535.0f + 0.5f);
                 u16_buf[row_start + x] = static_cast<uint16_t>(static_cast<uint32_t>(curr) - static_cast<uint32_t>(prev));
                 prev = curr;
@@ -323,7 +327,8 @@ bool splice_sldp_bytes(
             uint32_t row_start = y * width;
             uint8_t prev = 0;
             for (uint32_t x = 0; x < width; ++x) {
-                float v = std::clamp(depth_floats[row_start + x], 0.0f, 1.0f);
+                float raw = depth_floats[row_start + x];
+                float v = std::isfinite(raw) ? std::clamp(raw, 0.0f, 1.0f) : 0.0f;
                 uint8_t curr = static_cast<uint8_t>(v * 255.0f + 0.5f);
                 u8_buf[row_start + x] = static_cast<uint8_t>(static_cast<uint32_t>(curr) - static_cast<uint32_t>(prev));
                 prev = curr;
@@ -399,6 +404,10 @@ bool splice_sldp_bytes(
     size_t cur_off = 8;
     while (cur_off + 12 <= in_size) {
         uint32_t c_len = read_be32(in_png + cur_off);
+        if (static_cast<uint64_t>(cur_off) + 12ull + static_cast<uint64_t>(c_len) > in_size) {
+            out_error = "Corrupt PNG chunk extends past end of file";
+            return false;
+        }
         const uint8_t *c_type = in_png + cur_off + 4;
         if (std::memcmp(c_type, "IEND", 4) == 0) {
             break;
@@ -453,14 +462,26 @@ bool inject_sldp(
         return false;
     }
 
-    std::ofstream out(png_path, std::ios::binary | std::ios::trunc);
+    // Atomic replace via sibling temp file.
+    std::string tmp_path = png_path + ".sldp.tmp";
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
     if (!out) {
-        out_error = "Cannot open file for writing: " + png_path;
+        out_error = "Cannot open temp file for writing: " + tmp_path;
         return false;
     }
 
-    if (!out.write(reinterpret_cast<const char *>(out_buffer.data()), out_buffer.size())) {
+    out.write(reinterpret_cast<const char *>(out_buffer.data()), out_buffer.size());
+    out.flush();
+    bool ok = out.good();
+    out.close();
+    if (!ok) {
+        std::remove(tmp_path.c_str());
         out_error = "Failed to write modified PNG: " + png_path;
+        return false;
+    }
+    if (!MoveFileExA(tmp_path.c_str(), png_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::remove(tmp_path.c_str());
+        out_error = "Failed to finalize modified PNG: " + png_path;
         return false;
     }
     out.close();

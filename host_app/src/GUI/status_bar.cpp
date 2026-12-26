@@ -21,6 +21,12 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
     if (ImGui::Begin("##BottomStatusBar", nullptr, kFlags)) {
         ImGui::AlignTextToFramePadding();
 
+        const float btn_area_w = 138.0f;
+        const float win_x = ImGui::GetWindowPos().x;
+        const float win_w = ImGui::GetWindowWidth();
+        const float left_clip_max_x = win_x + (std::max)(10.0f, win_w - btn_area_w - 6.0f);
+        ImGui::PushClipRect(ImVec2(win_x, top_offset), ImVec2(left_clip_max_x, top_offset + height), true);
+
         const auto &layer_view = gui.get_active_layer_view();
         if (img_w > 0 && img_h > 0) {
             if (layer_view.valid) {
@@ -104,13 +110,10 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
                   "%s", gui.m_status_msg.c_str());
         }
 
-        const float btn_area_w = 138.0f;
-        const float right_pos = ImGui::GetWindowWidth() - btn_area_w;
-        if (right_pos > ImGui::GetCursorPosX() + 10.0f) {
-            ImGui::SameLine(right_pos);
-        } else {
-            ImGui::SameLine();
-        }
+        ImGui::PopClipRect();
+
+        const float right_pos = win_w - btn_area_w;
+        ImGui::SameLine(right_pos);
 
         if (ImGui::SmallButton("Fit")) gui.m_req_fit_view = true;
         gui.register_dom_last_item("status_btn_fit", "Fit", "button", false, true);

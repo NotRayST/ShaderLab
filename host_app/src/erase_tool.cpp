@@ -961,6 +961,9 @@ bool EraseTool::trigger_erase(const std::wstring &base_image_path, const std::ws
                 });
                 if (wait_ok && m_daemon_result_line.find("[DONE]") != std::string::npos) {
                     success = true;
+                } else if (!wait_ok) {
+                    log(2, "LaMa daemon timed out after 120s; stopping daemon before fallback");
+                    stop_worker();
                 }
             }
 
