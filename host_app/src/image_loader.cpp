@@ -28,19 +28,19 @@ bool ImageLoader::load_from_file(ID3D11Device *device, const wchar_t *path, Load
         return false;
     }
 
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    _fseeki64(f, 0, SEEK_END);
+    __int64 file_size = _ftelli64(f);
+    _fseeki64(f, 0, SEEK_SET);
 
-    if (file_size <= 0) {
+    if (file_size <= 0 || file_size > 2LL * 1024LL * 1024LL * 1024LL) {
         fclose(f);
         out_image.error_code = IPC_ERR_LOAD_FAILED;
-        out_image.error_msg = L"File is empty: " + std::wstring(path);
+        out_image.error_msg = (file_size <= 0) ? (L"File is empty: " + std::wstring(path)) : (L"File exceeds 2 GB limit: " + std::wstring(path));
         return false;
     }
 
-    std::vector<uint8_t> buffer(file_size);
-    size_t read_bytes = fread(buffer.data(), 1, file_size, f);
+    std::vector<uint8_t> buffer(static_cast<size_t>(file_size));
+    size_t read_bytes = fread(buffer.data(), 1, static_cast<size_t>(file_size), f);
     fclose(f);
 
     if (read_bytes != static_cast<size_t>(file_size)) {
@@ -97,8 +97,10 @@ bool ImageLoader::load_from_file(ID3D11Device *device, const wchar_t *path, Load
     stbi_image_free(pixels);
 
     if (FAILED(hr)) {
+        wchar_t hbuf[32] = {};
+        swprintf_s(hbuf, L"0x%08lX", static_cast<unsigned long>(hr));
         out_image.error_code = IPC_ERR_LOAD_FAILED;
-        out_image.error_msg = L"Failed to create D3D11Texture2D (hr=0x" + std::to_wstring(hr) + L")";
+        out_image.error_msg = L"Failed to create D3D11Texture2D (hr=" + std::wstring(hbuf) + L")";
         return false;
     }
 
@@ -127,7 +129,8 @@ bool ImageLoader::load_from_file(ID3D11Device *device, const wchar_t *path, Load
     bool depth_loaded = false;
     DepthMapHeader chunk_hdr = {};
 
-    if (fs::exists(sidecar_path)) {
+    std::error_code fs_ec;
+    if (fs::exists(sidecar_path, fs_ec)) {
         SidecarDepthHeader header = {};
         std::string err;
         int u8_len = WideCharToMultiByte(CP_UTF8, 0, sidecar_path.c_str(), -1, nullptr, 0, nullptr, nullptr);

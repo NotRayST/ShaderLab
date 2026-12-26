@@ -12,7 +12,8 @@ struct ViewportTransform {
     float pan_y = 0.0f;
 
     bool is_identity() const {
-        return (std::abs(angle) < 0.001f || std::abs(angle - 360.0f) < 0.001f) &&
+        float a = std::fmod(std::abs(angle), 360.0f);
+        return (a < 0.001f || std::abs(a - 360.0f) < 0.001f) &&
                (std::abs(zoom - 1.0f) < 0.001f) &&
                (std::abs(pan_x) < 0.001f) &&
                (std::abs(pan_y) < 0.001f);

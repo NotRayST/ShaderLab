@@ -269,7 +269,12 @@ std::string UpscaleManager::find_python_executable() const {
 
     wchar_t path_buf[MAX_PATH] = {};
     if (SearchPathW(nullptr, L"python.exe", nullptr, MAX_PATH, path_buf, nullptr) > 0) {
-        return gui::to_utf8(path_buf);
+        std::string found = gui::to_utf8(path_buf);
+        std::string low = found;
+        std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (low.find("\\windowsapps\\") == std::string::npos) {
+            return found;
+        }
     }
     return {};
 }

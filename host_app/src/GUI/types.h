@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <imgui.h>
 #include <commdlg.h>
+#include <shobjidl.h>
 #include <shellapi.h>
 #include <string>
 #include <vector>
@@ -314,37 +315,113 @@ inline std::string to_utf8(const std::wstring &wstr) {
     return out;
 }
 
-inline bool open_file_dialog(HWND hwnd, const wchar_t *filter, std::wstring &out_path) {
-    wchar_t filename[MAX_PATH] = {};
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = filename;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameW(&ofn)) {
-        out_path = filename;
-        return true;
+inline std::vector<COMDLG_FILTERSPEC> parse_win32_filter_specs(const wchar_t *filter, std::vector<std::wstring> &storage) {
+    std::vector<COMDLG_FILTERSPEC> specs;
+    storage.clear();
+    if (!filter) return specs;
+    const wchar_t *p = filter;
+    while (*p) {
+        std::wstring label(p);
+        p += label.size() + 1;
+        if (!*p) break;
+        std::wstring pattern(p);
+        p += pattern.size() + 1;
+        storage.push_back(std::move(label));
+        storage.push_back(std::move(pattern));
     }
-    return false;
+    specs.reserve(storage.size() / 2);
+    for (size_t i = 0; i + 1 < storage.size(); i += 2) {
+        specs.push_back({ storage[i].c_str(), storage[i + 1].c_str() });
+    }
+    return specs;
+}
+
+inline bool open_file_dialog(HWND hwnd, const wchar_t *filter, std::wstring &out_path) {
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool should_uninit = SUCCEEDED(co_hr);
+    bool ok = false;
+    IFileOpenDialog *dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+        std::vector<std::wstring> storage;
+        auto specs = parse_win32_filter_specs(filter, storage);
+        if (!specs.empty()) dlg->SetFileTypes(static_cast<UINT>(specs.size()), specs.data());
+        if (SUCCEEDED(dlg->Show(hwnd))) {
+            IShellItem *item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR psz = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+                    out_path = psz;
+                    CoTaskMemFree(psz);
+                    ok = true;
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    } else {
+        std::vector<wchar_t> filename(32768, L'\0');
+        OPENFILENAMEW ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter;
+        ofn.lpstrFile = filename.data();
+        ofn.nMaxFile = static_cast<DWORD>(filename.size());
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) {
+            out_path = filename.data();
+            ok = true;
+        }
+    }
+    if (should_uninit) CoUninitialize();
+    return ok;
 }
 
 inline bool save_file_dialog(HWND hwnd, const wchar_t *filter, const wchar_t *def_ext, std::wstring &out_path) {
-    wchar_t filename[MAX_PATH] = {};
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = filename;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = def_ext;
-    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-    if (GetSaveFileNameW(&ofn)) {
-        out_path = filename;
-        return true;
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool should_uninit = SUCCEEDED(co_hr);
+    bool ok = false;
+    IFileSaveDialog *dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg))) && dlg) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT | FOS_NOCHANGEDIR);
+        std::vector<std::wstring> storage;
+        auto specs = parse_win32_filter_specs(filter, storage);
+        if (!specs.empty()) dlg->SetFileTypes(static_cast<UINT>(specs.size()), specs.data());
+        if (def_ext && *def_ext) dlg->SetDefaultExtension(def_ext);
+        if (SUCCEEDED(dlg->Show(hwnd))) {
+            IShellItem *item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                PWSTR psz = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+                    out_path = psz;
+                    CoTaskMemFree(psz);
+                    ok = true;
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    } else {
+        std::vector<wchar_t> filename(32768, L'\0');
+        OPENFILENAMEW ofn = {};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter;
+        ofn.lpstrFile = filename.data();
+        ofn.nMaxFile = static_cast<DWORD>(filename.size());
+        ofn.lpstrDefExt = def_ext;
+        ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+        if (GetSaveFileNameW(&ofn)) {
+            out_path = filename.data();
+            ok = true;
+        }
     }
-    return false;
+    if (should_uninit) CoUninitialize();
+    return ok;
 }
 
 inline void BulletTextWrapped(const char *fmt, ...) {

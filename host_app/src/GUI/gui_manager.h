@@ -165,13 +165,6 @@ public:
         return true;
     }
 
-    bool pop_save_snapshot_request(std::wstring &out_path) {
-        if (!m_req_save_snapshot) return false;
-        m_req_save_snapshot = false;
-        out_path = m_save_snapshot_path;
-        return true;
-    }
-
     bool pop_save_project_request() {
         const bool req = m_req_save_project;
         m_req_save_project = false;
@@ -380,8 +373,20 @@ public:
         }
     }
 
-    void set_active_layer_view(const LayerStatusView &view) { m_active_layer_view = view; }
+    void set_active_layer_view(const LayerStatusView &view) {
+        m_active_layer_view = view;
+        if (!view.valid && m_edit_layer_effects) {
+            m_edit_layer_effects = false;
+        }
+    }
     const LayerStatusView &get_active_layer_view() const { return m_active_layer_view; }
+
+    void set_layers_panel_rect(ImVec2 mn, ImVec2 mx) { m_layers_panel_min = mn; m_layers_panel_max = mx; }
+    bool is_point_in_layers_panel(float x, float y) const {
+        return (m_layers_panel_max.x > m_layers_panel_min.x && m_layers_panel_max.y > m_layers_panel_min.y &&
+                x >= m_layers_panel_min.x && x <= m_layers_panel_max.x &&
+                y >= m_layers_panel_min.y && y <= m_layers_panel_max.y);
+    }
 
     void set_checkerboard_config(const CheckerboardConfig &cfg) { m_checkerboard = cfg; }
     const CheckerboardConfig &get_checkerboard_config() const { return m_checkerboard; }
@@ -645,9 +650,6 @@ public:
                                          uint32_t img_w, uint32_t img_h, float zoom_level, float pan_x, float pan_y);
 
 private:
-    void render_tool_options_bar(float x_offset, float top_offset, float width, float height,
-                                 uint32_t img_w, uint32_t img_h);
-
     void screen_to_doc_px(float sx, float sy, float &out_dx, float &out_dy) const;
     int hit_test_crop_handle(float sx, float sy) const;
     int hit_test_move_handle(float sx, float sy) const;
@@ -744,8 +746,8 @@ private:
 
     bool m_req_open_image = false;
     std::wstring m_open_image_path;
-    bool m_req_save_snapshot = false;
-    std::wstring m_save_snapshot_path;
+    ImVec2 m_layers_panel_min = { 0.0f, 0.0f };
+    ImVec2 m_layers_panel_max = { 0.0f, 0.0f };
     bool m_req_attach_depth = false;
     std::wstring m_attach_depth_path;
     bool m_req_reset_view = false;

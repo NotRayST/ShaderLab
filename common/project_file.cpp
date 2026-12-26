@@ -116,6 +116,39 @@ static std::string json_escape_str(const std::string &src) {
     return out;
 }
 
+static void append_utf8_codepoint(std::string &out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+static bool parse_hex4(const std::string &src, size_t pos, uint32_t &out_val) {
+    if (pos + 4 > src.size()) return false;
+    uint32_t v = 0;
+    for (int k = 0; k < 4; ++k) {
+        char c = src[pos + k];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(10 + (c - 'a'));
+        else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(10 + (c - 'A'));
+        else return false;
+    }
+    out_val = v;
+    return true;
+}
+
 static std::string json_unescape_str(const std::string &src) {
     std::string out;
     out.reserve(src.size());
@@ -131,6 +164,23 @@ static std::string json_unescape_str(const std::string &src) {
             case 't':  out.push_back('\t'); break;
             case 'b':  out.push_back('\b'); break;
             case 'f':  out.push_back('\f'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (parse_hex4(src, i + 1, cp)) {
+                    i += 4;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && i + 6 < src.size() && src[i + 1] == '\\' && src[i + 2] == 'u') {
+                        uint32_t low = 0;
+                        if (parse_hex4(src, i + 3, low) && low >= 0xDC00u && low <= 0xDFFFu) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                            i += 6;
+                        }
+                    }
+                    append_utf8_codepoint(out, cp);
+                } else {
+                    out.push_back('u');
+                }
+                break;
+            }
             default:   out.push_back(next); break;
             }
         } else {
@@ -163,9 +213,10 @@ static std::string build_manifest_json(
     ).count();
 
     std::ostringstream ss;
+    ss.precision(9);
     ss << "{\n";
     ss << "  \"format_version\": \"" << format_version << "\",\n";
-    ss << "  \"app_version\": \"v2.0\",\n";
+    ss << "  \"app_version\": \"v0.05\",\n";
     ss << "  \"timestamp\": " << now_ms << ",\n";
     ss << "  \"original_image_name\": \"" << json_escape_str(orig_img_name) << "\",\n";
     ss << "  \"image_width\": " << canvas_width << ",\n";
@@ -279,6 +330,7 @@ static std::string build_layers_json(
     const std::vector<std::string> &png_entries
 ) {
     std::ostringstream ss;
+    ss.precision(9);
     ss << "{\n  \"layers\": [\n";
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto &L = layers[i];
@@ -943,8 +995,17 @@ bool load_project_v2(
         }
 
         std::ofstream out_f(dest_file, std::ios::binary);
-        if (out_f.is_open() && !payload.empty()) {
-            out_f.write(reinterpret_cast<const char *>(payload.data()), payload.size());
+        if (!out_f.is_open()) {
+            out_error = L"Failed to extract archive entry: " + dest_file.filename().wstring();
+            return false;
+        }
+        if (!payload.empty()) {
+            out_f.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+            out_f.flush();
+            if (!out_f.good()) {
+                out_error = L"Disk write failed extracting: " + dest_file.filename().wstring();
+                return false;
+            }
         }
 
         in.seekg(next_cd, std::ios::beg);

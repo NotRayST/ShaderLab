@@ -41,19 +41,12 @@ public:
     );
 
     bool has_runtime(const std::string &effect_key) const;
-    bool is_compiling(const std::string &effect_key) const;
     void enqueue_precompile(const std::filesystem::path &path, uint32_t width, uint32_t height, bool high_priority = false);
-    void remove_runtime(const std::string &effect_key);
     void clear_external_runtimes();
+    void advance_frame(float frametime_sec);
+    std::string get_compile_error(const std::string &effect_key) const;
 
     static std::vector<std::filesystem::path> discover_shader_files();
-
-    int scan_and_load_shaders(
-        ID3D11Device *device,
-        uint32_t width,
-        uint32_t height,
-        std::vector<ShaderLabEffect> &out_effects
-    );
 
     ID3D11ShaderResourceView *process(
         ID3D11DeviceContext *context,
@@ -109,15 +102,27 @@ private:
     ComPtr<ID3D11RasterizerState> m_raster_state;
     ComPtr<ID3D11ShaderResourceView> m_dummy_white_srv;
 
+    struct PingPongPair {
+        uint32_t w = 0;
+        uint32_t h = 0;
+        ComPtr<ID3D11Texture2D> tex_a;
+        ComPtr<ID3D11RenderTargetView> rtv_a;
+        ComPtr<ID3D11ShaderResourceView> srv_a;
+        ComPtr<ID3D11Texture2D> tex_b;
+        ComPtr<ID3D11RenderTargetView> rtv_b;
+        ComPtr<ID3D11ShaderResourceView> srv_b;
+    };
+    std::unordered_map<uint64_t, PingPongPair> m_rt_pool;
+
     uint32_t m_target_w = 0;
     uint32_t m_target_h = 0;
-    ComPtr<ID3D11Texture2D> m_tex_a;
-    ComPtr<ID3D11RenderTargetView> m_rtv_a;
-    ComPtr<ID3D11ShaderResourceView> m_srv_a;
+    ID3D11Texture2D *m_tex_a = nullptr;
+    ID3D11RenderTargetView *m_rtv_a = nullptr;
+    ID3D11ShaderResourceView *m_srv_a = nullptr;
 
-    ComPtr<ID3D11Texture2D> m_tex_b;
-    ComPtr<ID3D11RenderTargetView> m_rtv_b;
-    ComPtr<ID3D11ShaderResourceView> m_srv_b;
+    ID3D11Texture2D *m_tex_b = nullptr;
+    ID3D11RenderTargetView *m_rtv_b = nullptr;
+    ID3D11ShaderResourceView *m_srv_b = nullptr;
 
     ComPtr<ID3D11PixelShader> m_ps_sharpen;
     ComPtr<ID3D11PixelShader> m_ps_vignette;
@@ -161,9 +166,15 @@ private:
     std::atomic<uint64_t> m_generation{1};
 
     std::unordered_map<std::string, std::unique_ptr<shaderlab::CompiledEffectRuntime>> m_runtimes;
-    std::unordered_set<std::string> m_failed_compile_keys;
+    struct FailedCompileInfo {
+        std::string error;
+        std::filesystem::file_time_type mtime{};
+        bool has_mtime = false;
+    };
+    std::unordered_map<std::string, FailedCompileInfo> m_failed_compiles;
 
     uint32_t m_frame_count = 0;
     float m_elapsed_timer_ms = 0.0f;
+    bool m_frame_advanced_this_tick = false;
     bool m_initialized = false;
 };

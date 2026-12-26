@@ -127,16 +127,38 @@ void apply_section_values_to_effect(
             gui::ShaderLabUniform u;
             u.name = kv.first;
             u.label = kv.first;
-            auto comps = parse_csv_floats(kv.second);
+            const std::string trimmed_v = trim_copy(kv.second);
+            const std::string low_v = to_lower_copy(trimmed_v);
+            auto comps = parse_csv_floats(trimmed_v);
             if (comps.size() >= 3) {
                 u.type = (comps.size() == 3) ? gui::ShaderLabUniform::Type::Color3 : gui::ShaderLabUniform::Type::Color4;
                 for (size_t c = 0; c < comps.size() && c < 4; ++c) {
                     u.color_val[c] = comps[c];
                     u.default_color[c] = comps[c];
                 }
+            } else if (low_v == "true" || low_v == "false") {
+                u.type = gui::ShaderLabUniform::Type::Bool;
+                u.bool_val = (low_v == "true");
+                u.default_bool = u.bool_val;
+            } else if (!trimmed_v.empty() && trimmed_v.find('.') == std::string::npos &&
+                       trimmed_v.find('e') == std::string::npos && trimmed_v.find('E') == std::string::npos &&
+                       comps.size() == 1) {
+                char *endp = nullptr;
+                long iv = std::strtol(trimmed_v.c_str(), &endp, 10);
+                if (endp && *endp == '\0') {
+                    u.type = gui::ShaderLabUniform::Type::Int;
+                    u.int_val = static_cast<int>(iv);
+                    u.default_int = u.int_val;
+                    u.float_val = static_cast<float>(iv);
+                    u.default_float = u.float_val;
+                } else {
+                    u.type = gui::ShaderLabUniform::Type::Float;
+                    try { u.float_val = std::stof(trimmed_v); } catch (...) { u.float_val = 0.0f; }
+                    u.default_float = u.float_val;
+                }
             } else {
                 u.type = gui::ShaderLabUniform::Type::Float;
-                try { u.float_val = std::stof(kv.second); } catch (...) { u.float_val = 0.0f; }
+                try { u.float_val = std::stof(trimmed_v); } catch (...) { u.float_val = 0.0f; }
                 u.default_float = u.float_val;
             }
             fx.uniforms.push_back(std::move(u));
@@ -266,8 +288,11 @@ bool deserialize_effects_from_preset_ini(const std::vector<uint8_t> &ini_bytes, 
         int count = 0;
         try { count = std::max(0, std::stoi(meta_it->second.lookup.at("count"))); } catch (...) { count = 0; }
 
+        // Merge saved preset entries onto existing discovered shaders instead of wiping unreferenced ones
+        std::vector<gui::ShaderLabEffect> untouched = effects;
+        std::vector<bool> matched_flags(untouched.size(), false);
         std::vector<gui::ShaderLabEffect> rebuilt;
-        rebuilt.reserve(static_cast<size_t>(count));
+        rebuilt.reserve(static_cast<size_t>(count) + untouched.size());
 
         for (int i = 0; i < count; ++i) {
             std::string prefix = "fx." + std::to_string(i) + ".";
@@ -279,10 +304,13 @@ bool deserialize_effects_from_preset_ini(const std::vector<uint8_t> &ini_bytes, 
 
             gui::ShaderLabEffect entry;
             bool matched_existing = false;
-            for (const auto &existing : effects) {
+            for (size_t ei = 0; ei < untouched.size(); ++ei) {
+                if (matched_flags[ei]) continue;
+                const auto &existing = untouched[ei];
                 if ((!path.empty() && existing.file_path == path) || (!name.empty() && existing.name == name)) {
                     entry = existing;
                     matched_existing = true;
+                    matched_flags[ei] = true;
                     break;
                 }
             }
@@ -299,6 +327,13 @@ bool deserialize_effects_from_preset_ini(const std::vector<uint8_t> &ini_bytes, 
                 apply_section_values_to_effect(entry, sec_it->second, !matched_existing);
             }
             rebuilt.push_back(std::move(entry));
+        }
+
+        for (size_t ei = 0; ei < untouched.size(); ++ei) {
+            if (!matched_flags[ei]) {
+                untouched[ei].enabled = false;
+                rebuilt.push_back(std::move(untouched[ei]));
+            }
         }
 
         effects = std::move(rebuilt);

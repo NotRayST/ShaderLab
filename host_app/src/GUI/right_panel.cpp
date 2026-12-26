@@ -586,15 +586,26 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select Depth-Anything-V2 neural encoder checkpoint:\nViT-L: Maximum depth precision (1.3GB)\nViT-B: Balanced accuracy/speed (390MB)\nViT-S: Fastest inference (100MB)");
 
         auto &req = ToolRequirements::get();
-        if (req.is_depth_downloading()) {
+        auto &dmgr = DepthManager::get();
+        if (dmgr.is_downloading()) {
             ImGui::Spacing();
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextColored(ImVec4(0.3f, 0.8f, 1.0f, 1.0f), "%s", req.get_depth_download_status().c_str());
+            ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s", dmgr.get_download_status_text().c_str());
+            ImGui::PopTextWrapPos();
+        } else if (!dmgr.get_download_error().empty()) {
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(0.95f, 0.40f, 0.35f, 1.0f), "%s", dmgr.get_download_error().c_str());
+            ImGui::PopTextWrapPos();
+        } else if (req.is_depth_downloading()) {
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "%s", req.get_depth_download_status().c_str());
             ImGui::PopTextWrapPos();
         } else if (!gui.m_depth_status_text.empty() && !gui.m_depth_is_busy) {
             ImGui::Spacing();
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", gui.m_depth_status_text.c_str());
+            ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.40f, 1.0f), "%s", gui.m_depth_status_text.c_str());
             ImGui::PopTextWrapPos();
         }
         } else if (gui.m_active_tool == ActiveTool::AiInpaint) {
@@ -835,12 +846,15 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                 ImGui::PopTextWrapPos();
             }
         } else if (gui.m_active_tool == ActiveTool::Rotate) {
-            const float base_quad = std::round(HorizonAlignState::normalize_angle_signed180(gui.m_last_angle) / 90.0f) * 90.0f;
-            float fine_angle = HorizonAlignState::normalize_angle_signed180(gui.m_last_angle - base_quad);
+            static float s_drag_base_quad = 0.0f;
+            if (!gui.m_is_dragging_angle_slider) {
+                s_drag_base_quad = std::round(HorizonAlignState::normalize_angle_signed180(gui.m_last_angle) / 90.0f) * 90.0f;
+            }
+            float fine_angle = HorizonAlignState::normalize_angle_signed180(gui.m_last_angle - s_drag_base_quad);
             ImGui::TextUnformatted("Fine Angle");
             ImGui::SetNextItemWidth(-1.0f);
             if (ImGui::SliderFloat("##rot_angle", &fine_angle, -45.0f, 45.0f, "%.2f deg")) {
-                gui.apply_rotation_delta(base_quad + fine_angle, "Rotate", "rot_slider_right");
+                gui.apply_rotation_delta(s_drag_base_quad + fine_angle, "Rotate", "rot_slider_right");
             }
             gui.m_is_dragging_angle_slider = ImGui::IsItemActive();
             gui.register_dom_last_item("rot_slider_angle", "Angle", "slider", gui.m_is_dragging_angle_slider, true);
@@ -1008,14 +1022,12 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                 ImGui::EndDisabled();
                 gui.register_dom_last_item("depth_btn_generate", dl_buf, "button", false, false);
             } else if (!model_present) {
-                const char *dl_label = "Download & Generate Depth (1.3GB)";
-                if (gui.m_depth_encoder == "vitb") dl_label = "Download & Generate Depth (390MB)";
-                else if (gui.m_depth_encoder == "vits") dl_label = "Download & Generate Depth (100MB)";
+                const char *dl_label = "Download Depth (1.3GB)";
+                if (gui.m_depth_encoder == "vitb") dl_label = "Download Depth (390MB)";
+                else if (gui.m_depth_encoder == "vits") dl_label = "Download Depth (100MB)";
 
                 if (ImGui::Button(dl_label, ImVec2(-1.0f, bottom_btn_h))) {
-                    if (!depth_mgr.trigger_model_download(gui.m_depth_encoder)) {
-                        req.trigger_depth_download(gui.m_depth_encoder);
-                    }
+                    depth_mgr.trigger_model_download(gui.m_depth_encoder);
                 }
                 gui.register_dom_last_item("depth_btn_generate", dl_label, "button");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Download Depth Anything V2 (%s) model checkpoint", gui.m_depth_encoder.c_str());
@@ -1052,9 +1064,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                 gui.register_dom_last_item("erase_btn_inpaint", dl_buf, "button", false, false);
             } else if (!model_present) {
                 if (ImGui::Button("Download LaMa Big HD (196MB)", ImVec2(-1.0f, bottom_btn_h))) {
-                    if (!erase_tool.trigger_model_download()) {
-                        req.trigger_lama_download();
-                    }
+                    erase_tool.trigger_model_download();
                 }
                 gui.register_dom_last_item("erase_btn_inpaint", "Download LaMa Big HD (196MB)", "button");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Download neural inpainting model (common/big-lama.pt) required for object erasing");

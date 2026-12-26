@@ -120,7 +120,7 @@ private:
 
     TextToolSettings m_settings;
     char m_font_filter[128] = {};
-    char m_text_edit_buf[8192] = {};
+    std::string m_text_edit_buf;
     bool m_text_buf_synced = false;
 
     bool m_req_create_layer = false;
