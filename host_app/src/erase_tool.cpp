@@ -567,20 +567,27 @@ std::wstring EraseTool::find_python_executable() const {
 bool EraseTool::is_model_present() const { return !find_lama_model_path().empty(); }
 
 class EraseModelDownloadCallback : public IBindStatusCallback {
+    std::atomic<ULONG> m_ref_count{1};
 public:
     std::atomic<float> *progress_out = nullptr;
     std::atomic<bool> *cancel_flag = nullptr;
+    virtual ~EraseModelDownloadCallback() = default;
     STDMETHOD(QueryInterface)(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IBindStatusCallback) {
             *ppv = static_cast<IBindStatusCallback*>(this);
+            AddRef();
             return S_OK;
         }
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
-    STDMETHOD_(ULONG, AddRef)() override { return 1; }
-    STDMETHOD_(ULONG, Release)() override { return 1; }
+    STDMETHOD_(ULONG, AddRef)() override { return ++m_ref_count; }
+    STDMETHOD_(ULONG, Release)() override {
+        ULONG r = --m_ref_count;
+        if (r == 0) delete this;
+        return r;
+    }
     STDMETHOD(OnStartBinding)(DWORD, IBinding*) override { return S_OK; }
     STDMETHOD(GetPriority)(LONG*) override { return S_OK; }
     STDMETHOD(OnLowResource)(DWORD) override { return S_OK; }
@@ -614,12 +621,13 @@ bool EraseTool::trigger_model_download() {
 
     m_download_thread = std::thread([this]() {
         fs::path dest = get_base_dirs().empty() ? fs::current_path() / "common" : get_base_dirs()[0] / "common";
-        fs::create_directories(dest);
+        std::error_code dir_ec;
+        fs::create_directories(dest, dir_ec);
         fs::path tmp = dest / "big-lama.pt.tmp", target = dest / "big-lama.pt";
 
-        EraseModelDownloadCallback cb;
-        cb.progress_out = &m_download_progress;
-        cb.cancel_flag = &m_cancel_download;
+        auto *cb = new EraseModelDownloadCallback();
+        cb->progress_out = &m_download_progress;
+        cb->cancel_flag = &m_cancel_download;
 
         bool downloaded = false;
         for (auto u : { L"https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt",
@@ -627,18 +635,19 @@ bool EraseTool::trigger_model_download() {
                         L"https://huggingface.co/fashn-ai/LaMa/resolve/main/big-lama.pt" }) {
             if (m_cancel_download.load()) break;
             m_download_progress.store(0.0f);
-            if (SUCCEEDED(URLDownloadToFileW(nullptr, u, tmp.wstring().c_str(), 0, &cb)) &&
-                fs::exists(tmp) && fs::file_size(tmp) >= 100000000) {
-                std::error_code ec;
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            if (SUCCEEDED(URLDownloadToFileW(nullptr, u, tmp.wstring().c_str(), 0, cb)) &&
+                fs::exists(tmp, ec) && !ec && fs::file_size(tmp, ec) >= 100000000ULL && !ec) {
                 fs::rename(tmp, target, ec);
-                if (!ec && fs::exists(target)) {
+                if (!ec && fs::exists(target, ec) && !ec) {
                     downloaded = true;
                     break;
                 }
             }
-            std::error_code ec;
             fs::remove(tmp, ec);
         }
+        cb->Release();
 
         {
             std::lock_guard<std::mutex> lock(m_cache_mutex);

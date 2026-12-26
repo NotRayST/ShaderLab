@@ -1,5 +1,6 @@
 #include "status_bar.h"
 #include "gui_manager.h"
+#include "theme.h"
 
 #include <cstdio>
 
@@ -57,56 +58,56 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
         };
 
         if (gui.m_master_bypass) {
-            badge(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "BYPASS ACTIVE");
+            badge(theme_error_color(), "BYPASS ACTIVE");
         }
         if (gui.is_depth_peek_active()) {
-            badge(ImVec4(0.45f, 0.85f, 1.00f, 1.0f), "3D DEPTH PEEK");
+            badge(theme_info_color(), "3D DEPTH PEEK");
         }
         if (gui.m_before_after) {
-            badge(ImVec4(0.95f, 0.72f, 0.35f, 1.0f), "SPLIT COMPARE");
+            badge(theme_warning_color(), "SPLIT COMPARE");
         }
 
         switch (gui.m_active_tool) {
         case ActiveTool::Move:
-            badge(ImVec4(0.40f, 0.88f, 0.92f, 1.0f),
+            badge(theme_info_color(),
                   "MOVE (X: %.0f, Y: %.0f)",
                   layer_view.offset_x, layer_view.offset_y);
             break;
         case ActiveTool::Rotate:
-            badge(ImVec4(0.95f, 0.84f, 0.35f, 1.0f),
+            badge(theme_warning_color(),
                   "ROTATE (%.2f deg)",
                   gui.m_last_angle);
             break;
         case ActiveTool::Crop: {
             const auto rect = gui.get_crop_state().get_pixel_rect(img_w, img_h);
-            badge(ImVec4(0.85f, 0.90f, 0.95f, 1.0f),
+            badge(ImGui::GetStyleColorVec4(ImGuiCol_Text),
                   "CROP (%dx%d px)", rect.w, rect.h);
             break;
         }
         case ActiveTool::RasterErase: {
             const auto &re = gui.get_raster_eraser();
-            badge(ImVec4(0.90f, 0.75f, 0.45f, 1.0f),
+            badge(theme_warning_color(),
                   "ERASER (%.0fpx | H:%.0f%% | O:%.0f%%)",
                   re.brush_size, re.brush_hardness * 100.0f, re.brush_opacity * 100.0f);
             break;
         }
         case ActiveTool::AiInpaint:
-            badge(ImVec4(0.95f, 0.50f, 0.50f, 1.0f),
+            badge(theme_error_color(),
                   "AI OBJECT ERASE (%s, %.0fpx)",
                   gui.is_erase_subtract() ? "Sub -" : "Add +", gui.m_erase_radius);
             break;
         case ActiveTool::Text:
-            badge(ImVec4(0.65f, 0.82f, 1.00f, 1.0f), "TEXT TOOL");
+            badge(theme_info_color(), "TEXT TOOL");
             break;
         case ActiveTool::Upscale:
-            badge(ImVec4(0.60f, 0.92f, 0.72f, 1.0f), "AI UPSCALER");
+            badge(theme_success_color(), "AI UPSCALER");
             break;
         default:
             break;
         }
 
         if (!gui.m_status_msg.empty() && ImGui::GetTime() < gui.m_status_msg_until) {
-            badge(gui.m_status_msg_error ? ImVec4(0.98f, 0.42f, 0.42f, 1.0f) : ImVec4(0.45f, 0.90f, 0.58f, 1.0f),
+            badge(gui.m_status_msg_error ? theme_error_color() : theme_success_color(),
                   "%s", gui.m_status_msg.c_str());
         }
 

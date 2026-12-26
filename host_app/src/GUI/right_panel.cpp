@@ -888,6 +888,16 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             ImGui::Spacing();
             if (ImGui::Button("Reset Rotation", ImVec2(-1.0f, 24.0f))) {
                 gui.apply_rotation_delta(0.0f, "Reset Rotation");
+                if (gui.m_horizon_state.flip_horizontal) {
+                    gui.m_horizon_state.flip_horizontal = false;
+                    gui.m_req_flip_horizontal = true;
+                    if (gui.on_flip_layer) gui.on_flip_layer(true, false);
+                }
+                if (gui.m_horizon_state.flip_vertical) {
+                    gui.m_horizon_state.flip_vertical = false;
+                    gui.m_req_flip_vertical = true;
+                    if (gui.on_flip_layer) gui.on_flip_layer(false, true);
+                }
             }
             gui.register_dom_last_item("rot_btn_reset", "Reset", "button", false, true);
 

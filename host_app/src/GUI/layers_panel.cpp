@@ -414,20 +414,22 @@ bool render_layers_panel(
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
-    // Bottom action toolbar (5 buttons fitted dynamically to panel width)
+    // Bottom action toolbar (5 buttons fitted dynamically to panel width, compact labels below 46px)
     float toolbar_w = ImGui::GetContentRegionAvail().x;
-    float btn_w = (std::max)(36.0f, (toolbar_w - style.ItemSpacing.x * 4.0f) / 5.0f);
+    float btn_w = (std::max)(34.0f, (toolbar_w - style.ItemSpacing.x * 4.0f) / 5.0f);
+    const bool compact_btns = (btn_w < 46.0f);
 
-    if (ImGui::Button("+ New##lbtn_new", ImVec2(btn_w, 0.0f))) {
+    if (ImGui::Button(compact_btns ? "New##lbtn_new" : "+ New##lbtn_new", ImVec2(btn_w, 0.0f))) {
         gui.notify_before_edit("New Layer");
         if (stack.add_empty_layer("", device) >= 0) {
             changed = true;
         }
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("New blank layer");
     gui.register_dom_last_item("layers_btn_new", "New Layer", "button");
 
     ImGui::SameLine();
-    if (ImGui::Button("Import##lbtn_imp", ImVec2(btn_w, 0.0f))) {
+    if (ImGui::Button(compact_btns ? "Imp##lbtn_imp" : "Import##lbtn_imp", ImVec2(btn_w, 0.0f))) {
         if (callbacks && callbacks->on_import_clicked) {
             callbacks->on_import_clicked();
         } else {
@@ -442,6 +444,7 @@ bool render_layers_panel(
             }
         }
     }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Import image as new layer");
     gui.register_dom_last_item("layers_btn_import", "Import Image Layer", "button");
 
     ImGui::SameLine();
@@ -452,6 +455,7 @@ bool render_layers_panel(
             changed = true;
         }
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Duplicate active layer");
     ImGui::EndDisabled();
     gui.register_dom_last_item("layers_btn_dup", "Duplicate Layer", "button", false, has_active);
 
@@ -459,12 +463,13 @@ bool render_layers_panel(
                      !stack.layers[static_cast<size_t>(stack.active_index - 1)].lock_pixels;
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_merge);
-    if (ImGui::Button("Merge##lbtn_merge", ImVec2(btn_w, 0.0f))) {
+    if (ImGui::Button(compact_btns ? "Mrg##lbtn_merge" : "Merge##lbtn_merge", ImVec2(btn_w, 0.0f))) {
         gui.notify_before_edit("Merge Layer");
         if (stack.merge_down(device, context, compositor)) {
             changed = true;
         }
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Merge active layer down");
     ImGui::EndDisabled();
     gui.register_dom_last_item("layers_btn_merge", "Merge Down", "button", false, can_merge);
 
@@ -477,6 +482,7 @@ bool render_layers_panel(
             changed = true;
         }
     }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Delete active layer");
     ImGui::EndDisabled();
     gui.register_dom_last_item("layers_btn_del", "Delete Layer", "button", false, can_del);
 

@@ -220,8 +220,11 @@ int CliRender::execute(const CliOptions &opts) {
     fs::path out_dir;
     if (!opts.output_path.empty()) {
         out_dir = opts.output_path;
-        if (images.size() > 1 || fs::is_directory(opts.output_path) || !out_dir.has_extension()) {
-            fs::create_directories(out_dir);
+        std::error_code dir_ec;
+        if (images.size() > 1 || fs::is_directory(opts.output_path, dir_ec) || !out_dir.has_extension()) {
+            fs::create_directories(out_dir, dir_ec);
+        } else if (out_dir.has_parent_path()) {
+            fs::create_directories(out_dir.parent_path(), dir_ec);
         }
     } else {
         if (fs::is_directory(opts.input_path)) {

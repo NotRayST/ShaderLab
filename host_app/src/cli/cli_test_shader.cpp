@@ -156,10 +156,14 @@ int CliTestShader::execute(const CliOptions &opts) {
     std::vector<ShaderErrorInfo> errors = parse_reshade_log_errors(final_log_content, filename);
 
     bool has_compile_errors = false;
+    size_t error_count = 0;
+    size_t warning_count = 0;
     for (const auto &e : errors) {
         if (!e.is_warning) {
             has_compile_errors = true;
-            break;
+            ++error_count;
+        } else {
+            ++warning_count;
         }
     }
 
@@ -180,7 +184,8 @@ int CliTestShader::execute(const CliOptions &opts) {
         std::cout << "{\n"
                   << "  \"shader\": \"" << json_escape(shader_u8) << "\",\n"
                   << "  \"compiled\": " << (final_compiled ? "true" : "false") << ",\n"
-                  << "  \"error_count\": " << errors.size() << ",\n"
+                  << "  \"error_count\": " << error_count << ",\n"
+                  << "  \"warning_count\": " << warning_count << ",\n"
                   << "  \"errors\": [\n";
         for (size_t i = 0; i < errors.size(); ++i) {
             const auto &e = errors[i];
