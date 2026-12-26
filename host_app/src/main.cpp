@@ -103,7 +103,7 @@ static bool is_erase_stage_path(const std::wstring &path) {
     return p.find(L"erase_stages") != std::wstring::npos;
 }
 
-static fs::path get_workspace_root() {
+static fs::path get_workspace_parent_root() {
     wchar_t temp_dir[MAX_PATH] = {};
     if (GetTempPathW(MAX_PATH, temp_dir) == 0) {
         return {};
@@ -111,14 +111,38 @@ static fs::path get_workspace_root() {
     return fs::path(temp_dir) / "ShaderLab" / "workspace";
 }
 
+static fs::path get_workspace_root() {
+    fs::path base = get_workspace_parent_root();
+    if (base.empty()) return {};
+    return base / (L"pid_" + std::to_wstring(GetCurrentProcessId()));
+}
+
+static bool is_process_alive_pid(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD code = 0;
+    bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
 static void clean_stale_workspace_on_startup() {
-    fs::path ws_dir = get_workspace_root();
-    if (ws_dir.empty()) return;
+    fs::path base = get_workspace_parent_root();
+    if (base.empty()) return;
     std::error_code ec;
-    fs::create_directories(ws_dir, ec);
-    for (const auto &entry : fs::directory_iterator(ws_dir, ec)) {
-        fs::remove_all(entry.path(), ec);
+    fs::create_directories(base, ec);
+    DWORD self_pid = GetCurrentProcessId();
+    for (const auto &entry : fs::directory_iterator(base, ec)) {
+        std::wstring name = entry.path().filename().wstring();
+        if (name.rfind(L"pid_", 0) == 0 && name.size() > 4) {
+            DWORD pid = static_cast<DWORD>(_wcstoui64(name.c_str() + 4, nullptr, 10));
+            if (pid != self_pid && !is_process_alive_pid(pid)) {
+                fs::remove_all(entry.path(), ec);
+            }
+        }
     }
+    fs::create_directories(get_workspace_root(), ec);
 }
 
 static void remove_doc_workspace_dir(const std::wstring &doc_dir_key) {
@@ -1362,6 +1386,30 @@ static int run_app(int argc, wchar_t **argv) {
         project_file::DepthState ds;
         ds.has_depth = doc.image.has_depth;
         ds.far_plane = doc.image.far_plane;
+        fs::path temp_depth_sidecar;
+        if (ds.has_depth && !doc.image.depth_pixels.empty() && doc.image.depth_width > 0 && doc.image.depth_height > 0) {
+            fs::path ws_dir = get_workspace_root();
+            if (!ws_dir.empty()) {
+                std::error_code dec;
+                fs::create_directories(ws_dir, dec);
+                temp_depth_sidecar = ws_dir / (L"save_depth_" + std::to_wstring(doc.id) + L".sldepth");
+                depth_file::SidecarDepthHeader sh = {};
+                sh.width = doc.image.depth_width;
+                sh.height = doc.image.depth_height;
+                sh.encoding = 0; // R32F lossless
+                sh.far_plane = doc.image.far_plane > 0.0f ? doc.image.far_plane : 1000.0f;
+                std::string d_err;
+                if (depth_file::write_sidecar(wide_to_utf8(temp_depth_sidecar.wstring()), sh, doc.image.depth_pixels.data(), doc.image.depth_pixels.size(), d_err)) {
+                    ds.depth_sidecar_path = temp_depth_sidecar.wstring();
+                }
+            }
+        }
+        if (ds.has_depth && ds.depth_sidecar_path.empty() && !doc.file_path.empty()) {
+            fs::path sidecar = fs::path(doc.file_path);
+            sidecar.replace_extension(L".sldepth");
+            std::error_code dec;
+            if (fs::exists(sidecar, dec)) ds.depth_sidecar_path = sidecar.wstring();
+        }
 
         std::vector<project_file::SerializedLayerEntry> serialized_layers;
         serialized_layers.reserve(doc.layer_stack.layers.size());
