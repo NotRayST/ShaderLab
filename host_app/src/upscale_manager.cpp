@@ -636,8 +636,9 @@ bool UpscaleManager::start_upscale(
             std::string depth_err;
             if (upscale_depth_sidecar_bilinear(input_depth_path, out_depth_path, target_w, target_h, depth_err)) {
                 final_depth_path = out_depth_path;
+            } else if (!depth_err.empty()) {
+                err_msg = "Depth sidecar upscale failed: " + depth_err;
             }
-            // keep upscaled image even if sidecar failed, but attach note if desired
         }
 
         {
@@ -647,9 +648,9 @@ bool UpscaleManager::start_upscale(
             if (ok) {
                 m_completed_image_path = out_image_path;
                 m_completed_depth_path = final_depth_path;
-                m_completed_error.clear();
-                m_last_error.clear();
-                m_status_message = "Upscale complete";
+                m_completed_error = err_msg;
+                m_last_error = err_msg;
+                m_status_message = err_msg.empty() ? "Upscale complete" : "Upscale complete (depth warning)";
                 m_progress_pct.store(100);
             } else {
                 m_completed_image_path.clear();

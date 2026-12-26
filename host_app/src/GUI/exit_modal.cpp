@@ -1,4 +1,5 @@
 #include "exit_modal.h"
+#include "theme.h"
 #include <algorithm>
 #include <string>
 
@@ -71,11 +72,11 @@ ExitModalDecision render_unsaved_exit_modal(
         const float avail_w = ImGui::GetContentRegionAvail().x;
         const float btn_w = std::max(90.0f, (avail_w - spacing_x * 2.0f) / 3.0f);
 
-        // Primary Save action
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.173f, 0.427f, 0.722f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.220f, 0.502f, 0.820f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.145f, 0.365f, 0.635f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        // Primary Save action (theme-derived accent)
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_Header));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_HeaderActive));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_Text));
         if (ImGui::Button("Save", ImVec2(btn_w, 0.0f))) {
             decision = ExitModalDecision::SaveAndExit;
             ImGui::CloseCurrentPopup();

@@ -736,6 +736,41 @@ static int run_app(int argc, wchar_t **argv) {
     gfx.add_input_hook(CustomUI::input_hook, &custom_ui);
     EraseTool::get().set_stage_callback(on_erase_stage_changed);
 
+    if (gfx.is_warp()) {
+        custom_ui.set_status_message("Warning: running on WARP software GPU fallback", true, 12.0f);
+    }
+
+    auto remove_doc_autosave_snapshot = [](uint32_t doc_id) {
+        fs::path autosave_dir = host_log::get_config_dir() / L"autosave";
+        fs::path snap_path = autosave_dir / (L"pid_" + std::to_wstring(GetCurrentProcessId()) + L"_doc_" + std::to_wstring(doc_id) + L".autosave");
+        std::error_code aec;
+        fs::remove(snap_path, aec);
+    };
+
+    // Detect stale .autosave recovery snapshots from dead PIDs (CORE-10)
+    {
+        fs::path autosave_dir = host_log::get_config_dir() / L"autosave";
+        std::error_code aec;
+        std::vector<fs::path> stale_snaps;
+        if (fs::exists(autosave_dir, aec) && fs::is_directory(autosave_dir, aec)) {
+            DWORD self_pid = GetCurrentProcessId();
+            for (const auto &entry : fs::directory_iterator(autosave_dir, aec)) {
+                if (!entry.is_regular_file(aec)) continue;
+                std::wstring fname = entry.path().filename().wstring();
+                if (entry.path().extension() == L".autosave" && fname.rfind(L"pid_", 0) == 0) {
+                    DWORD pid = static_cast<DWORD>(_wcstoui64(fname.c_str() + 4, nullptr, 10));
+                    if (pid != self_pid && !is_process_alive_pid(pid)) {
+                        stale_snaps.push_back(entry.path());
+                    }
+                }
+            }
+        }
+        if (!stale_snaps.empty()) {
+            host_log::warn("Autosave", "Found " + std::to_string(stale_snaps.size()) + " recovery snapshot(s) from a previous session");
+            custom_ui.set_status_message("Found " + std::to_string(stale_snaps.size()) + " autosave recovery file(s) in %APPDATA%\\ShaderLab\\autosave", false, 10.0f);
+        }
+    }
+
     std::wcout << L"[Host] Graphics device initialized. Entering live render loop.\n";
 
     uint32_t last_preview_counter = 0;
@@ -1241,6 +1276,7 @@ static int run_app(int argc, wchar_t **argv) {
 
         std::wstring closed_doc_key = doc_stage_dir_key(doc.id);
         std::wstring closed_stage_key = doc.erase_state.stage_dir_key.empty() ? closed_doc_key : doc.erase_state.stage_dir_key;
+        remove_doc_autosave_snapshot(doc.id);
         app_documents.erase(app_documents.begin() + idx);
         remove_doc_workspace_dir(closed_doc_key);
         if (!(EraseTool::get().is_processing() &&
@@ -1513,6 +1549,7 @@ static int run_app(int argc, wchar_t **argv) {
 
         doc.project_path = proj_path;
         doc.is_dirty = false;
+        remove_doc_autosave_snapshot(doc.id);
         if (control_block && doc_idx == active_doc_idx) {
             wcsncpy_s(control_block->active_project_path, kMaxPathW, proj_path.c_str(), _TRUNCATE);
             control_block->project_dirty = 0;
@@ -3427,7 +3464,14 @@ static int run_app(int argc, wchar_t **argv) {
                     }
                     active_image.width = static_cast<uint32_t>(cw);
                     active_image.height = static_cast<uint32_t>(ch);
+                    // CORE-25: keep active_image/original_image GPU textures synced to cropped layer stack
+                    if (!doc.layer_stack.layers.empty() && doc.layer_stack.layers.front().texture && doc.layer_stack.layers.front().srv) {
+                        active_image.texture = doc.layer_stack.layers.front().texture;
+                        active_image.srv = doc.layer_stack.layers.front().srv;
+                    }
                     doc.image = active_image;
+                    original_image = active_image;
+                    doc.original_image = active_image;
                     doc.is_dirty = true;
                     custom_ui.get_crop_state().reset(active_image.width, active_image.height);
                     viewport.zoom_fit(active_image.width, active_image.height);
@@ -3522,7 +3566,12 @@ static int run_app(int argc, wchar_t **argv) {
                             sync_depth_to_ipc();
                             custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
                             sync_tabs_to_ui();
-                            set_host_status(control_block, L"Upscaled to " + std::to_wstring(active_image.width) + L"x" + std::to_wstring(active_image.height));
+                            if (!up_err.empty()) {
+                                set_host_status(control_block, L"Upscaled (warning): " + utf8_to_wide(up_err));
+                                custom_ui.set_status_message("Upscaled with warning: " + up_err, true, 6.0f);
+                            } else {
+                                set_host_status(control_block, L"Upscaled to " + std::to_wstring(active_image.width) + L"x" + std::to_wstring(active_image.height));
+                            }
                         }
                     } else if (!up_err.empty()) {
                         set_host_status(control_block, L"Upscale failed: " + utf8_to_wide(up_err));
@@ -3935,6 +3984,9 @@ static int run_app(int argc, wchar_t **argv) {
                     }
                 }
 
+                // FX-06: advance pipeline frame timer once per rendered frame (not per layer pass)
+                pipeline.advance_frame(dt);
+
                 ID3D11ShaderResourceView *display_srv = nullptr;
                 if (custom_ui.is_master_bypass_active()) {
                     display_srv = comp_srv;
@@ -3948,6 +4000,12 @@ static int run_app(int argc, wchar_t **argv) {
                         active_image.has_depth ? active_image.depth_srv.Get() : nullptr,
                         dt
                     );
+                }
+
+                // FX-03: sync async shader compile errors onto UI rows for tooltip/badge feedback
+                for (auto &fx : custom_ui.get_effects_mut()) {
+                    const std::string key = !fx.file_path.empty() ? fx.file_path : fx.name;
+                    fx.compile_error = pipeline.get_compile_error(key);
                 }
 
                 gfx.set_render_target();

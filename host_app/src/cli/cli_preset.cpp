@@ -139,6 +139,16 @@ int CliPreset::execute(const CliOptions &opts) {
                 }
             }
         }
+        // Also report parameters present in p1 that were removed in p2
+        for (const auto &[sec, kv_map] : p1.sections) {
+            auto it_sec = p2.sections.find(sec);
+            for (const auto &[k, val_a] : kv_map) {
+                if (k == "Techniques" || k == "TechniqueSorting") continue;
+                if (it_sec == p2.sections.end() || it_sec->second.find(k) == it_sec->second.end()) {
+                    changed_params.push_back({sec, k, val_a, "<removed>"});
+                }
+            }
+        }
 
         if (opts.json_output) {
             std::cout << "{\n"

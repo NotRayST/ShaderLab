@@ -55,9 +55,18 @@ static std::wstring find_python() {
         L"C:\\Program Files\\Python311\\python.exe"
     };
     for (const auto &p : known) {
-        if (fs::exists(p)) return p;
+        std::error_code ec;
+        if (fs::exists(p, ec)) return p;
     }
-    return L"python.exe";
+    wchar_t found[MAX_PATH] = {};
+    if (SearchPathW(nullptr, L"python.exe", nullptr, MAX_PATH, found, nullptr) > 0) {
+        std::wstring low = found;
+        std::transform(low.begin(), low.end(), low.begin(), ::towlower);
+        if (low.find(L"\\windowsapps\\") == std::wstring::npos) {
+            return found;
+        }
+    }
+    return L"";
 }
 
 static std::wstring find_script() {
@@ -179,7 +188,11 @@ int CliDepth::execute(const CliOptions &opts) {
                          + L" --encoder " + utf8_to_wide(opts.encoder.c_str())
                          + L" --far-plane " + std::to_wstring(opts.far_plane);
 
-        if (opts.embed_png && img_p.extension() == ".png") {
+        std::wstring ext_low = img_p.extension().wstring();
+        std::transform(ext_low.begin(), ext_low.end(), ext_low.begin(), ::towlower);
+        const bool is_png = (ext_low == L".png");
+
+        if (opts.embed_png && is_png) {
             cmd += L" --output-raw \"" + temp_raw.wstring() + L"\"";
         } else {
             cmd += L" --output-sidecar \"" + target_sidecar.wstring() + L"\"";
@@ -195,15 +208,19 @@ int CliDepth::execute(const CliOptions &opts) {
 
         bool ok = false;
         if (CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 180000); // 3 min timeout
+            DWORD wait_res = WaitForSingleObject(pi.hProcess, 180000); // 3 min timeout
             DWORD exit_code = 1;
-            GetExitCodeProcess(pi.hProcess, &exit_code);
+            if (wait_res == WAIT_TIMEOUT) {
+                TerminateProcess(pi.hProcess, 1);
+            } else {
+                GetExitCodeProcess(pi.hProcess, &exit_code);
+            }
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
             ok = (exit_code == 0);
         }
 
-        if (ok && opts.embed_png && img_p.extension() == ".png") {
+        if (ok && opts.embed_png && is_png) {
             // read temp raw floats and inject png chunk
             std::ifstream in_raw(temp_raw, std::ios::binary | std::ios::ate);
             if (in_raw.is_open()) {
