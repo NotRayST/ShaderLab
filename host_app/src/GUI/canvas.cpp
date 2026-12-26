@@ -353,22 +353,21 @@ void render_center_canvas(GuiManager &gui, float left_offset, float top_offset,
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f, 16.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
         if (ImGui::Begin("##CanvasEmptyOverlay", nullptr, kEmptyFlags)) {
-            ImGui::TextUnformatted("ShaderLab Studio");
+            ImGui::TextUnformatted("ShaderLab");
             ImGui::Separator();
             ImGui::Spacing();
             ImGui::TextWrapped("Drag & drop an image or .shaderlab project here, or use File -> Open Image or Project (Ctrl+O).");
             ImGui::Spacing();
             if (ImGui::Button("Open Image / Project...", ImVec2(-1.0f, 28.0f))) {
                 gui.m_req_open_image = false;
-                // Trigger standard Ctrl+O path via menu/IPC or keyboard simulation if needed
-                wchar_t file_buf[MAX_PATH] = {};
+                wchar_t file_buf[4096] = {};
                 OPENFILENAMEW ofn = {};
                 ofn.lStructSize = sizeof(ofn);
                 ofn.hwndOwner = gui.get_hwnd();
-                ofn.lpstrFilter = L"Supported Files\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.shaderlab\0All Files\0*.*\0";
+                ofn.lpstrFilter = L"Supported Files\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.webp;*.shaderlab;*.slab\0All Files\0*.*\0";
                 ofn.lpstrFile = file_buf;
-                ofn.nMaxFile = MAX_PATH;
-                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                ofn.nMaxFile = 4096;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
                 if (GetOpenFileNameW(&ofn)) {
                     gui.m_open_image_path = file_buf;
                     gui.m_req_open_image = true;

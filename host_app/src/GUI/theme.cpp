@@ -45,8 +45,8 @@ void apply_photoshop_gray_theme() {
     colors[ImGuiCol_ScrollbarGrabHovered]  = ImVec4(0.38f, 0.38f, 0.40f, 1.00f);
     colors[ImGuiCol_ScrollbarGrabActive]   = ImVec4(0.44f, 0.44f, 0.48f, 1.00f);
     colors[ImGuiCol_CheckMark]             = ImVec4(0.35f, 0.65f, 0.95f, 1.00f);
-    colors[ImGuiCol_SliderGrab]            = ImVec4(0.35f, 0.55f, 0.85f, 1.00f);
-    colors[ImGuiCol_SliderGrabActive]      = ImVec4(0.45f, 0.68f, 0.98f, 1.00f);
+    colors[ImGuiCol_SliderGrab]            = ImVec4(0.35f, 0.55f, 0.85f, 0.45f);
+    colors[ImGuiCol_SliderGrabActive]      = ImVec4(0.45f, 0.68f, 0.98f, 0.70f);
     colors[ImGuiCol_Button]                = ImVec4(0.24f, 0.24f, 0.26f, 1.00f);
     colors[ImGuiCol_ButtonHovered]         = ImVec4(0.30f, 0.30f, 0.33f, 1.00f);
     colors[ImGuiCol_ButtonActive]          = ImVec4(0.36f, 0.36f, 0.40f, 1.00f);

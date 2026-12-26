@@ -26,17 +26,22 @@ void draw_tool_icon(ImDrawList *draw, ToolIconType icon, ImVec2 center, ImU32 co
         break;
     }
     case ToolIconType::Hand: {
-        // Crisp cursor / pointer arrow (Hand / Pan Tool H)
-        const ImVec2 arrow_pts[] = {
-            ImVec2(cx - 4.5f, cy - 7.5f),
-            ImVec2(cx - 4.5f, cy + 5.5f),
-            ImVec2(cx - 1.2f, cy + 2.4f),
-            ImVec2(cx + 1.4f, cy + 7.5f),
-            ImVec2(cx + 3.2f, cy + 6.6f),
-            ImVec2(cx + 0.6f, cy + 1.6f),
-            ImVec2(cx + 4.8f, cy + 1.6f),
+        // Open-hand pan icon (Hand / Pan Tool H)
+        const ImVec2 palm[] = {
+            ImVec2(cx - 4.0f, cy + 0.5f),
+            ImVec2(cx - 4.0f, cy + 5.0f),
+            ImVec2(cx - 1.5f, cy + 7.2f),
+            ImVec2(cx + 2.8f, cy + 7.2f),
+            ImVec2(cx + 5.0f, cy + 4.8f),
+            ImVec2(cx + 5.0f, cy - 0.5f),
         };
-        draw->AddConvexPolyFilled(arrow_pts, 7, col);
+        draw->AddPolyline(palm, 6, col, ImDrawFlags_None, kStroke);
+        // Four fingers + thumb
+        draw->AddLine(ImVec2(cx - 4.0f, cy + 0.5f), ImVec2(cx - 4.0f, cy - 4.5f), col, kStroke);
+        draw->AddLine(ImVec2(cx - 1.4f, cy - 0.5f), ImVec2(cx - 1.4f, cy - 6.8f), col, kStroke);
+        draw->AddLine(ImVec2(cx + 1.2f, cy - 0.5f), ImVec2(cx + 1.2f, cy - 7.0f), col, kStroke);
+        draw->AddLine(ImVec2(cx + 3.8f, cy + 0.0f), ImVec2(cx + 3.8f, cy - 5.2f), col, kStroke);
+        draw->AddLine(ImVec2(cx - 4.0f, cy + 2.6f), ImVec2(cx - 6.8f, cy - 0.5f), col, kStroke);
         break;
     }
     case ToolIconType::Rotate: {

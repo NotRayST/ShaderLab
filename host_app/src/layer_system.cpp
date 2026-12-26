@@ -414,7 +414,7 @@ bool LayerStack::merge_down(ID3D11Device *device, ID3D11DeviceContext *context, 
 
     DocumentLayer &lower = layers[static_cast<size_t>(active_index - 1)];
     DocumentLayer &upper = layers[static_cast<size_t>(active_index)];
-    if (lower.lock_pixels) {
+    if (lower.lock_pixels || upper.lock_pixels) {
         return false;
     }
 
@@ -445,6 +445,8 @@ bool LayerStack::merge_down(ID3D11Device *device, ID3D11DeviceContext *context, 
     lower.scale_x = 1.0f;
     lower.scale_y = 1.0f;
     lower.is_text_layer = false;
+    lower.is_adjustment_layer = false;
+    lower.effects.clear();
     lower.mark_dirty();
     lower.sync_to_gpu(device, context);
 
@@ -476,6 +478,10 @@ bool LayerStack::delete_active_layer(ID3D11Device *device) {
         only.is_text_layer = false;
         only.is_adjustment_layer = false;
         only.text_content.clear();
+        only.effects.clear();
+        only.lock_alpha = false;
+        only.lock_pixels = false;
+        only.lock_position = false;
         only.width = w;
         only.height = h;
         only.rgba_pixels.assign(static_cast<size_t>(w) * h * 4, 0);
@@ -487,6 +493,9 @@ bool LayerStack::delete_active_layer(ID3D11Device *device) {
         return true;
     }
 
+    if (layers[static_cast<size_t>(active_index)].lock_pixels) {
+        return false;
+    }
     layers.erase(layers.begin() + active_index);
     if (active_index >= static_cast<int>(layers.size())) {
         active_index = static_cast<int>(layers.size()) - 1;
@@ -784,7 +793,7 @@ ID3D11ShaderResourceView *LayerCompositor::composite_slice(
         }
         if (!layer->srv || layer->width == 0 || layer->height == 0) continue;
 
-        float eff_opacity = std::clamp(layer->opacity, 0.0f, 1.0f) * std::clamp(layer->fill_opacity, 0.0f, 1.0f);
+        float eff_opacity = std::clamp(layer->opacity, 0.0f, 1.0f);
         if (eff_opacity <= 0.0001f) continue;
 
         D3D11_MAPPED_SUBRESOURCE mapped = {};

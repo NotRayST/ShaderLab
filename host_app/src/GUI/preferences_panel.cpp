@@ -423,8 +423,9 @@ void apply_preferences_theme(const AppPreferences &prefs) {
     style.Colors[ImGuiCol_HeaderActive]        = is_light ? mix_colors(prefs.col_window_bg, prefs.col_accent, 0.42f, 1.0f) : to_imvec4(prefs.col_accent, 1.0f);
 
     style.Colors[ImGuiCol_CheckMark]           = to_imvec4(prefs.col_accent, 1.0f);
-    style.Colors[ImGuiCol_SliderGrab]          = to_imvec4(prefs.col_accent, 0.90f);
-    style.Colors[ImGuiCol_SliderGrabActive]    = to_imvec4(prefs.col_accent, 1.0f);
+    style.Colors[ImGuiCol_SliderGrab]          = to_imvec4(prefs.col_accent, 0.45f);
+    style.Colors[ImGuiCol_SliderGrabActive]    = to_imvec4(prefs.col_accent, 0.70f);
+    style.Colors[ImGuiCol_ModalWindowDimBg]    = is_light ? ImVec4(0.0f, 0.0f, 0.0f, 0.30f) : ImVec4(0.0f, 0.0f, 0.0f, 0.55f);
 
     style.Colors[ImGuiCol_Tab]                 = shift_color(prefs.col_window_bg, is_light ? -0.06f : 0.04f, 1.0f);
     style.Colors[ImGuiCol_TabHovered]          = mix_colors(prefs.col_window_bg, prefs.col_accent, is_light ? 0.28f : 0.70f, 1.0f);
@@ -668,7 +669,8 @@ bool load_preferences_json(ID3D11Device *device, AppPreferences &prefs, const st
 
     prefs.default_export_format = std::clamp(read_int_key(json, "default_export_format", 0), 0, 2);
     prefs.export_jpeg_quality = std::clamp(read_int_key(json, "export_jpeg_quality", 92), 10, 100);
-    prefs.autosave_interval_min = read_int_key(json, "autosave_interval_min", 0);
+    int raw_autosave = read_int_key(json, "autosave_interval_min", 0);
+    prefs.autosave_interval_min = (raw_autosave == 1 || raw_autosave == 5 || raw_autosave == 15) ? raw_autosave : 0;
 
     if (device) {
         if (!prefs.panel_texture_path.empty()) {

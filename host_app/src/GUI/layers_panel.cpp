@@ -203,22 +203,7 @@ bool render_layers_panel(
     }
     gui.register_dom_last_item("layers_slider_opacity", "Layer Opacity", "slider", false, has_active);
 
-    // Fill Opacity + Lock toggles row
-    float prev_fill = has_active ? active->fill_opacity : 1.0f;
-    float fill_pct = prev_fill * 100.0f;
-    ImGui::SetNextItemWidth((std::max)(85.0f, avail_w * 0.42f));
-    if (ImGui::SliderFloat("##layers_fill", &fill_pct, 0.0f, 100.0f, "Fill: %.0f%%")) {
-        if (active) {
-            float new_fill = std::clamp(fill_pct / 100.0f, 0.0f, 1.0f);
-            active->fill_opacity = prev_fill;
-            gui.notify_before_edit("Layer Fill", "layer_fill_" + std::to_string(active->id));
-            active->fill_opacity = new_fill;
-            changed = true;
-        }
-    }
-    gui.register_dom_last_item("layers_slider_fill", "Layer Fill Opacity", "slider", false, has_active);
-
-    ImGui::SameLine();
+    // Lock toggles row (Opacity-only model per design decision)
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Lock:");
 
@@ -337,10 +322,10 @@ bool render_layers_panel(
                         changed = true;
                     }
                     s_renaming_id = 0;
-                } else if (ImGui::IsKeyPressed(ImGuiKey_Escape) || !ImGui::IsItemActive()) {
-                    if (!s_rename_focus_next && !ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                        s_renaming_id = 0;
-                    }
+                } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                    s_renaming_id = 0;
+                } else if (!ImGui::IsItemActive() && !s_rename_focus_next && !ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    s_renaming_id = 0;
                 }
             } else {
                 ImGui::SetCursorScreenPos(ImVec2(text_x, row_start.y + 2.0f));
@@ -475,7 +460,7 @@ bool render_layers_panel(
     ImGui::EndDisabled();
     gui.register_dom_last_item("layers_btn_merge", "Merge Down", "button", false, can_merge);
 
-    bool can_del = has_active && (!active->lock_pixels || stack.layers.size() > 1);
+    bool can_del = has_active && !active->lock_pixels;
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_del);
     if (ImGui::Button("Del##lbtn_del", ImVec2(btn_w, 0.0f))) {

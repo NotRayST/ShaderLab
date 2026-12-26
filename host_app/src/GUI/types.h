@@ -290,11 +290,14 @@ public:
 private:
     static std::string json_escape(const std::string &s) {
         std::string r;
-        for (char c : s) {
-            if (c == '"') r += "\"";
-            else if (c == '\\') r += "\\\\";
-            else if (c == '\n') r += "\\n";
-            else r += c;
+        for (unsigned char uc : s) {
+            if (uc == '"') r += "\\\"";
+            else if (uc == '\\') r += "\\\\";
+            else if (uc == '\n') r += "\\n";
+            else if (uc == '\r') r += "\\r";
+            else if (uc == '\t') r += "\\t";
+            else if (uc < 0x20) { char buf[8]; std::snprintf(buf, sizeof(buf), "\\u%04x", uc); r += buf; }
+            else r += static_cast<char>(uc);
         }
         return r;
     }
