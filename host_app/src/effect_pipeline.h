@@ -80,7 +80,7 @@ private:
         float frametime_sec
     );
     static std::string make_runtime_key(const ShaderLabEffect &effect);
-    ID3D11SamplerState *select_sampler(int filter_mode, int address_mode) const;
+    ID3D11SamplerState *select_sampler(int filter_mode, int address_u, int address_v) const;
     ID3D11ShaderResourceView *prepare_reshade_depth(
         ID3D11DeviceContext *context,
         ID3D11ShaderResourceView *depth_srv,
@@ -96,6 +96,7 @@ private:
     ComPtr<ID3D11SamplerState> m_sampler_point_wrap;
     ComPtr<ID3D11SamplerState> m_sampler_linear_mirror;
     ComPtr<ID3D11SamplerState> m_sampler_linear_border;
+    mutable std::unordered_map<uint32_t, ComPtr<ID3D11SamplerState>> m_sampler_cache;
     ComPtr<ID3D11Buffer> m_param_cbuffer;
     ComPtr<ID3D11BlendState> m_blend_all;
     ComPtr<ID3D11BlendState> m_blend_rgb_only;
@@ -128,6 +129,7 @@ private:
     ComPtr<ID3D11PixelShader> m_ps_vignette;
     ComPtr<ID3D11PixelShader> m_ps_filmgrain;
     ComPtr<ID3D11PixelShader> m_ps_passthrough;
+    ComPtr<ID3D11PixelShader> m_ps_linear_to_srgb;
     ComPtr<ID3D11PixelShader> m_ps_depth_encode;
 
     uint32_t m_depth_w = 0;

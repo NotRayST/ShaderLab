@@ -112,7 +112,8 @@ bool render_preferences_tab(
     ID3D11Device *device,
     AppPreferences &prefs,
     UiDomRegistry *dom,
-    const std::function<void()> &on_changed = nullptr
+    const std::function<void()> &on_changed = nullptr,
+    const std::function<void(const std::string &)> &on_save_error = nullptr
 );
 
 } // namespace gui

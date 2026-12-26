@@ -36,6 +36,21 @@ float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 }
 )HLSL";
 
+const char *kBuiltinLinearToSrgbPS = R"HLSL(
+Texture2D g_Tex : register(t0);
+SamplerState g_Smp : register(s0);
+
+float4 PSMain(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 c = g_Tex.Sample(g_Smp, uv);
+    float3 rgb = max(c.rgb, 0.0);
+    float3 lo = rgb * 12.92;
+    float3 hi = 1.055 * pow(rgb, 1.0 / 2.4) - 0.055;
+    c.rgb = lerp(lo, hi, step(0.0031308, rgb));
+    return c;
+}
+)HLSL";
+
 const char *kBuiltinDepthEncodePS = R"HLSL(
 Texture2D g_Tex : register(t0);
 SamplerState g_Smp : register(s0);
@@ -231,6 +246,8 @@ void EffectPipeline::shutdown() {
     m_sampler_linear.Reset(); m_sampler_point.Reset();
     m_sampler_linear_wrap.Reset(); m_sampler_point_wrap.Reset();
     m_sampler_linear_mirror.Reset(); m_sampler_linear_border.Reset();
+    m_sampler_cache.clear();
+    m_ps_linear_to_srgb.Reset();
     m_param_cbuffer.Reset();
     m_blend_all.Reset(); m_blend_rgb_only.Reset();
     m_raster_state.Reset();
@@ -242,9 +259,10 @@ void EffectPipeline::shutdown() {
 }
 
 bool EffectPipeline::compile_builtin_shaders(ID3D11Device *device) {
-    ComPtr<ID3DBlob> vs_blob, ps_pt, ps_de, ps_sh, ps_vg, ps_fg;
+    ComPtr<ID3DBlob> vs_blob, ps_pt, ps_srgb, ps_de, ps_sh, ps_vg, ps_fg;
     if (!compile_builtin_shader(kBuiltinVS, "VSMain", "vs_5_0", vs_blob)) return false;
     if (!compile_builtin_shader(kBuiltinPassthroughPS, "PSMain", "ps_5_0", ps_pt)) return false;
+    if (!compile_builtin_shader(kBuiltinLinearToSrgbPS, "PSMain", "ps_5_0", ps_srgb)) return false;
     if (!compile_builtin_shader(kBuiltinDepthEncodePS, "PSMain", "ps_5_0", ps_de)) return false;
     if (!compile_builtin_shader(kBuiltinSharpenPS, "PSMain", "ps_5_0", ps_sh)) return false;
     if (!compile_builtin_shader(kBuiltinVignettePS, "PSMain", "ps_5_0", ps_vg)) return false;
@@ -252,6 +270,7 @@ bool EffectPipeline::compile_builtin_shaders(ID3D11Device *device) {
 
     if (FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &m_vs))) return false;
     if (FAILED(device->CreatePixelShader(ps_pt->GetBufferPointer(), ps_pt->GetBufferSize(), nullptr, &m_ps_passthrough))) return false;
+    if (FAILED(device->CreatePixelShader(ps_srgb->GetBufferPointer(), ps_srgb->GetBufferSize(), nullptr, &m_ps_linear_to_srgb))) return false;
     if (FAILED(device->CreatePixelShader(ps_de->GetBufferPointer(), ps_de->GetBufferSize(), nullptr, &m_ps_depth_encode))) return false;
     if (FAILED(device->CreatePixelShader(ps_sh->GetBufferPointer(), ps_sh->GetBufferSize(), nullptr, &m_ps_sharpen))) return false;
     if (FAILED(device->CreatePixelShader(ps_vg->GetBufferPointer(), ps_vg->GetBufferSize(), nullptr, &m_ps_vignette))) return false;
@@ -346,7 +365,7 @@ bool EffectPipeline::ensure_targets(ID3D11Device *device, uint32_t width, uint32
     td.Height = height;
     td.MipLevels = 1;
     td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -682,14 +701,38 @@ ID3D11ShaderResourceView *EffectPipeline::prepare_reshade_depth(
     return m_reshade_depth_srv.Get();
 }
 
-ID3D11SamplerState *EffectPipeline::select_sampler(int filter_mode, int address_mode) const {
-    if (filter_mode == 1) {
-        return (address_mode == 1) ? m_sampler_point_wrap.Get() : m_sampler_point.Get();
+ID3D11SamplerState *EffectPipeline::select_sampler(int filter_mode, int address_u, int address_v) const {
+    auto map_addr = [](int mode) -> D3D11_TEXTURE_ADDRESS_MODE {
+        if (mode == 1) return D3D11_TEXTURE_ADDRESS_WRAP;
+        if (mode == 2) return D3D11_TEXTURE_ADDRESS_MIRROR;
+        if (mode == 3) return D3D11_TEXTURE_ADDRESS_BORDER;
+        return D3D11_TEXTURE_ADDRESS_CLAMP;
+    };
+    const int fm = (filter_mode == 1) ? 1 : 0;
+    const int au = std::clamp(address_u, 0, 3);
+    const int av = std::clamp(address_v, 0, 3);
+    const uint32_t key = static_cast<uint32_t>(fm) | (static_cast<uint32_t>(au) << 2) | (static_cast<uint32_t>(av) << 4);
+    auto it = m_sampler_cache.find(key);
+    if (it != m_sampler_cache.end() && it->second) {
+        return it->second.Get();
     }
-    if (address_mode == 1) return m_sampler_linear_wrap.Get();
-    if (address_mode == 2) return m_sampler_linear_mirror.Get();
-    if (address_mode == 3) return m_sampler_linear_border.Get();
-    return m_sampler_linear.Get();
+    if (m_device) {
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = (fm == 1) ? D3D11_FILTER_MIN_MAG_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = map_addr(au);
+        sd.AddressV = map_addr(av);
+        sd.AddressW = map_addr(av);
+        sd.MaxAnisotropy = 1;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+        ComPtr<ID3D11SamplerState> created;
+        if (SUCCEEDED(m_device->CreateSamplerState(&sd, &created)) && created) {
+            auto *ptr = created.Get();
+            m_sampler_cache[key] = std::move(created);
+            return ptr;
+        }
+    }
+    return (fm == 1) ? m_sampler_point.Get() : m_sampler_linear.Get();
 }
 
 void EffectPipeline::blit_passthrough(
@@ -1010,7 +1053,7 @@ void EffectPipeline::execute_runtime_effect(
 
         // Bind reflected sampler slots
         for (const auto &ss : pass.sampler_slots) {
-            ID3D11SamplerState *smp = select_sampler(ss.filter_mode, ss.address_u);
+            ID3D11SamplerState *smp = select_sampler(ss.filter_mode, ss.address_u, ss.address_v);
             if (pass.is_compute) {
                 context->CSSetSamplers(ss.bind_point, 1, &smp);
             } else {
@@ -1059,6 +1102,29 @@ void EffectPipeline::execute_runtime_effect(
         if (writing_main) {
             current_srv = use_a ? m_srv_a : m_srv_b;
             use_a = !use_a;
+            if (pass.srgb_write && m_ps_linear_to_srgb) {
+                ID3D11RenderTargetView *srgb_rtv = use_a ? m_rtv_a : m_rtv_b;
+                D3D11_VIEWPORT vp{};
+                vp.Width = static_cast<float>(width);
+                vp.Height = static_cast<float>(height);
+                vp.MaxDepth = 1.0f;
+                context->RSSetViewports(1, &vp);
+                context->RSSetState(m_raster_state.Get());
+                context->OMSetBlendState(m_blend_all.Get(), nullptr, 0xFFFFFFFF);
+                context->OMSetRenderTargets(1, &srgb_rtv, nullptr);
+                context->VSSetShader(m_vs.Get(), nullptr, 0);
+                context->PSSetShader(m_ps_linear_to_srgb.Get(), nullptr, 0);
+                context->PSSetShaderResources(0, 1, &current_srv);
+                ID3D11SamplerState *smp = m_sampler_point.Get();
+                context->PSSetSamplers(0, 1, &smp);
+                context->IASetInputLayout(nullptr);
+                context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context->Draw(3, 0);
+                context->PSSetShaderResources(0, 1, null_srvs);
+                context->OMSetRenderTargets(0, nullptr, nullptr);
+                current_srv = use_a ? m_srv_a : m_srv_b;
+                use_a = !use_a;
+            }
         }
     }
 

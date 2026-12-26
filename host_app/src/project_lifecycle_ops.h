@@ -59,7 +59,8 @@ bool execute_save_project_archive(
     uint32_t canvas_height,
     int active_layer_index,
     const std::wstring &default_stem,
-    std::wstring &out_error
+    std::wstring &out_error,
+    const project_file::ExtraProjectState *extra_state = nullptr
 );
 
 // High-level Export / Export As handler from rendered D3D11 texture (if cancelled, returns false with empty out_error).

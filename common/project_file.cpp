@@ -206,7 +206,8 @@ static std::string build_manifest_json(
     uint32_t canvas_width,
     uint32_t canvas_height,
     uint32_t layer_count,
-    int active_layer_index
+    int active_layer_index,
+    const ExtraProjectState *extra
 ) {
     auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()
@@ -223,6 +224,10 @@ static std::string build_manifest_json(
     ss << "  \"image_height\": " << canvas_height << ",\n";
     ss << "  \"layer_count\": " << layer_count << ",\n";
     ss << "  \"active_layer_index\": " << active_layer_index << ",\n";
+    ss << "  \"flip_horizontal\": " << ((extra && extra->flip_horizontal) ? "true" : "false") << ",\n";
+    ss << "  \"flip_vertical\": " << ((extra && extra->flip_vertical) ? "true" : "false") << ",\n";
+    ss << "  \"depth_invert\": " << ((extra && extra->depth_invert) ? "true" : "false") << ",\n";
+    ss << "  \"master_bypass\": " << ((extra && extra->master_bypass) ? "true" : "false") << ",\n";
     ss << "  \"viewport\": {\n";
     ss << "    \"zoom\": " << v.zoom << ",\n";
     ss << "    \"angle\": " << v.angle << ",\n";
@@ -624,7 +629,8 @@ static bool save_project_common(
     uint32_t canvas_width,
     uint32_t canvas_height,
     int active_layer_index,
-    std::wstring &out_error
+    std::wstring &out_error,
+    const ExtraProjectState *extra_state = nullptr
 ) {
     if (project_path.empty()) {
         out_error = L"Target project path is empty";
@@ -662,7 +668,7 @@ static bool save_project_common(
     uint32_t layer_count = is_v2 ? static_cast<uint32_t>(layers_opt->size()) : 0;
     std::string manifest_json = build_manifest_json(
         format_ver, orig_img_name, view_state, depth_state,
-        canvas_width, canvas_height, layer_count, active_layer_index
+        canvas_width, canvas_height, layer_count, active_layer_index, extra_state
     );
 
     std::vector<ArchiveInputEntry> archive;
@@ -702,6 +708,81 @@ static bool save_project_common(
         }
     }
 
+    // Serialize erase tool mask and stages when present
+    std::string erase_state_json;
+    std::vector<uint8_t> erase_mask_zlib;
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> erase_stage_blobs;
+    if (extra_state) {
+        bool has_mask = !extra_state->erase_mask.empty() && extra_state->erase_mask_w > 0 && extra_state->erase_mask_h > 0;
+        bool has_stages = !extra_state->erase_stages.empty();
+        if (has_mask || has_stages) {
+            if (has_mask) {
+                mz_ulong bound = mz_compressBound(static_cast<mz_ulong>(extra_state->erase_mask.size()));
+                erase_mask_zlib.resize(bound);
+                mz_ulong out_len = bound;
+                if (mz_compress2(erase_mask_zlib.data(), &out_len, extra_state->erase_mask.data(),
+                                 static_cast<mz_ulong>(extra_state->erase_mask.size()), MZ_DEFAULT_COMPRESSION) == MZ_OK) {
+                    erase_mask_zlib.resize(out_len);
+                } else {
+                    erase_mask_zlib.clear();
+                    has_mask = false;
+                }
+            }
+
+            std::vector<std::string> stage_img_entries;
+            std::vector<std::string> stage_sidecar_entries;
+            for (size_t i = 0; i < extra_state->erase_stages.size(); ++i) {
+                const auto &st = extra_state->erase_stages[i];
+                std::string img_entry;
+                std::string sc_entry;
+                if (!st.img_path.empty()) {
+                    fs::path ip(st.img_path);
+                    std::error_code sec;
+                    std::vector<uint8_t> buf;
+                    if (fs::exists(ip, sec) && read_entire_file(ip, buf) && !buf.empty()) {
+                        std::string ext = ip.extension().string();
+                        if (ext.empty()) ext = ".png";
+                        img_entry = "erase/stage_" + std::to_string(i) + ext;
+                        erase_stage_blobs.emplace_back(img_entry, std::move(buf));
+                    }
+                }
+                if (!st.sidecar_path.empty()) {
+                    fs::path sp(st.sidecar_path);
+                    std::error_code sec;
+                    std::vector<uint8_t> buf;
+                    if (fs::exists(sp, sec) && read_entire_file(sp, buf) && !buf.empty()) {
+                        sc_entry = "erase/stage_" + std::to_string(i) + ".sldepth";
+                        erase_stage_blobs.emplace_back(sc_entry, std::move(buf));
+                    }
+                }
+                stage_img_entries.push_back(std::move(img_entry));
+                stage_sidecar_entries.push_back(std::move(sc_entry));
+            }
+
+            std::ostringstream es;
+            es << "{\n";
+            es << "  \"mask_w\": " << (has_mask ? extra_state->erase_mask_w : 0u) << ",\n";
+            es << "  \"mask_h\": " << (has_mask ? extra_state->erase_mask_h : 0u) << ",\n";
+            es << "  \"mask_raw_size\": " << (has_mask ? extra_state->erase_mask.size() : 0u) << ",\n";
+            es << "  \"stage_idx\": " << extra_state->erase_stage_idx << ",\n";
+            es << "  \"stages\": [\n";
+            for (size_t i = 0; i < stage_img_entries.size(); ++i) {
+                es << "    { \"img\": \"" << json_escape_str(stage_img_entries[i])
+                   << "\", \"sidecar\": \"" << json_escape_str(stage_sidecar_entries[i]) << "\" }"
+                   << ((i + 1 < stage_img_entries.size()) ? "," : "") << "\n";
+            }
+            es << "  ]\n}\n";
+            erase_state_json = es.str();
+            archive.push_back({ "erase/state.json", erase_state_json.data(), erase_state_json.size() });
+            if (has_mask && !erase_mask_zlib.empty()) {
+                archive.push_back({ "erase/mask.zlib", erase_mask_zlib.data(), erase_mask_zlib.size() });
+            }
+            for (const auto &kv : erase_stage_blobs) {
+                archive.push_back({ kv.first, kv.second.data(), kv.second.size() });
+            }
+        }
+    }
+
     return write_zip_archive(project_path, archive, out_error);
 }
 
@@ -729,11 +810,12 @@ bool save_project_v2(
     uint32_t canvas_width,
     uint32_t canvas_height,
     int active_layer_index,
-    std::wstring &out_error
+    std::wstring &out_error,
+    const ExtraProjectState *extra_state
 ) {
     return save_project_common(
         project_path, source_image_path, preset_ini_bytes,
-        view_state, depth_state, &layers, canvas_width, canvas_height, active_layer_index, out_error
+        view_state, depth_state, &layers, canvas_width, canvas_height, active_layer_index, out_error, extra_state
     );
 }
 
@@ -759,7 +841,8 @@ bool load_project_v2(
     std::wstring &out_preset_path,
     ProjectManifest &out_manifest,
     std::vector<SerializedLayerEntry> &out_layers,
-    std::wstring &out_error
+    std::wstring &out_error,
+    ExtraProjectState *out_extra
 ) {
     out_layers.clear();
     out_image_path.clear();
@@ -891,11 +974,24 @@ bool load_project_v2(
         out_manifest.view.lock_rot = parse_bool_field(manifest_str, "lock_rot", false);
         out_manifest.depth.has_depth = parse_bool_field(manifest_str, "has_depth", false);
         out_manifest.depth.far_plane = parse_float_field(manifest_str, "far_plane", 1000.0f);
+        out_manifest.flip_horizontal = parse_bool_field(manifest_str, "flip_horizontal", false);
+        out_manifest.flip_vertical = parse_bool_field(manifest_str, "flip_vertical", false);
+        out_manifest.depth_invert = parse_bool_field(manifest_str, "depth_invert", false);
+        out_manifest.master_bypass = parse_bool_field(manifest_str, "master_bypass", false);
+        if (out_extra) {
+            out_extra->flip_horizontal = out_manifest.flip_horizontal;
+            out_extra->flip_vertical = out_manifest.flip_vertical;
+            out_extra->depth_invert = out_manifest.depth_invert;
+            out_extra->master_bypass = out_manifest.master_bypass;
+        }
 
     // Pass 2: extract disk sidecars and read layer PNG payloads into memory.
     in.seekg(eocd.central_dir_offset, std::ios::beg);
     fs::path extracted_image_file;
     std::unordered_map<std::string, std::vector<uint8_t>> layer_blobs;
+    std::string erase_state_str;
+    std::vector<uint8_t> erase_mask_zlib_blob;
+    std::unordered_map<std::string, std::wstring> erase_extracted_files;
 
     for (uint16_t i = 0; i < eocd.total_records; ++i) {
         ZipCentralHeader ch;
@@ -956,6 +1052,31 @@ bool load_project_v2(
             in.seekg(next_cd, std::ios::beg);
             continue;
         }
+        if (fname.rfind("erase/", 0) == 0) {
+            if (fname == "erase/state.json") {
+                erase_state_str.assign(payload.begin(), payload.end());
+            } else if (fname == "erase/mask.zlib") {
+                erase_mask_zlib_blob = std::move(payload);
+            } else if (out_extra) {
+                fs::path safe_ef = fs::path(fname).filename();
+                if (!safe_ef.empty() && safe_ef != "." && safe_ef != "..") {
+                    fs::path erase_dir = extract_p / "erase";
+                    std::error_code eec;
+                    fs::create_directories(erase_dir, eec);
+                    fs::path dst_ef = erase_dir / safe_ef;
+                    std::ofstream ef(dst_ef, std::ios::binary);
+                    if (ef.is_open() && !payload.empty()) {
+                        ef.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size()));
+                        ef.flush();
+                        if (ef.good()) {
+                            erase_extracted_files[fname] = dst_ef.wstring();
+                        }
+                    }
+                }
+            }
+            in.seekg(next_cd, std::ios::beg);
+            continue;
+        }
 
         fs::path safe_fname = fs::path(fname).filename();
         if (safe_fname.empty() || safe_fname == "." || safe_fname == "..") {
@@ -1013,6 +1134,37 @@ bool load_project_v2(
 
     if (!layers_str.empty()) {
         parse_layers_json(layers_str, layer_blobs, out_layers);
+    }
+
+    if (out_extra && !erase_state_str.empty()) {
+        uint32_t mw = static_cast<uint32_t>(std::max(0, parse_int_field(erase_state_str, "mask_w", 0)));
+        uint32_t mh = static_cast<uint32_t>(std::max(0, parse_int_field(erase_state_str, "mask_h", 0)));
+        size_t mraw = static_cast<size_t>(std::max(0, parse_int_field(erase_state_str, "mask_raw_size", 0)));
+        if (mw > 0 && mh > 0 && mw <= 16384 && mh <= 16384 &&
+            static_cast<size_t>(mw) * static_cast<size_t>(mh) == mraw && !erase_mask_zlib_blob.empty()) {
+            std::vector<uint8_t> raw(mraw);
+            mz_ulong dest_len = static_cast<mz_ulong>(mraw);
+            if (mz_uncompress(raw.data(), &dest_len, erase_mask_zlib_blob.data(),
+                              static_cast<mz_ulong>(erase_mask_zlib_blob.size())) == MZ_OK && dest_len == mraw) {
+                out_extra->erase_mask = std::move(raw);
+                out_extra->erase_mask_w = mw;
+                out_extra->erase_mask_h = mh;
+            }
+        }
+        auto stage_objs = split_json_array_objects(erase_state_str, "stages");
+        for (const auto &so : stage_objs) {
+            EraseStageFileEntry entry;
+            std::string img_k = parse_string_field(so, "img");
+            std::string sc_k = parse_string_field(so, "sidecar");
+            if (auto it = erase_extracted_files.find(img_k); it != erase_extracted_files.end()) entry.img_path = it->second;
+            if (auto it = erase_extracted_files.find(sc_k); it != erase_extracted_files.end()) entry.sidecar_path = it->second;
+            if (!entry.img_path.empty()) out_extra->erase_stages.push_back(std::move(entry));
+        }
+        int sidx = parse_int_field(erase_state_str, "stage_idx", 0);
+        if (!out_extra->erase_stages.empty()) {
+            out_extra->erase_stage_idx = static_cast<size_t>(std::clamp(sidx, 0, static_cast<int>(out_extra->erase_stages.size()) - 1));
+            out_extra->erase_base_img = out_extra->erase_stages[0].img_path;
+        }
     }
 
     return true;

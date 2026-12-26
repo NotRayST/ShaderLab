@@ -1,4 +1,5 @@
 #include "tool_requirements.h"
+#include "../model_store.h"
 #include <urlmon.h>
 #include <system_error>
 
@@ -11,21 +12,28 @@ namespace gui {
 namespace {
 
 class DownloadCallback : public IBindStatusCallback {
+    std::atomic<ULONG> m_ref_count{1};
 public:
     std::atomic<float> *progress_out = nullptr;
     std::atomic<bool> *cancel_flag = nullptr;
+    virtual ~DownloadCallback() = default;
 
     STDMETHOD(QueryInterface)(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IBindStatusCallback) {
             *ppv = static_cast<IBindStatusCallback *>(this);
+            AddRef();
             return S_OK;
         }
         *ppv = nullptr;
         return E_NOINTERFACE;
     }
-    STDMETHOD_(ULONG, AddRef)() override { return 1; }
-    STDMETHOD_(ULONG, Release)() override { return 1; }
+    STDMETHOD_(ULONG, AddRef)() override { return ++m_ref_count; }
+    STDMETHOD_(ULONG, Release)() override {
+        ULONG r = --m_ref_count;
+        if (r == 0) delete this;
+        return r;
+    }
     STDMETHOD(OnStartBinding)(DWORD, IBinding *) override { return S_OK; }
     STDMETHOD(GetPriority)(LONG *) override { return S_OK; }
     STDMETHOD(OnLowResource)(DWORD) override { return S_OK; }
@@ -115,6 +123,11 @@ fs::path ToolRequirements::find_depth_model_path(const std::string &encoder) con
     if (encoder == "vitb") min_size = 300000000ULL;
     else if (encoder == "vitl") min_size = 1000000000ULL;
 
+    fs::path unified = model_store::get_models_dir() / fname;
+    if (fs::exists(unified, ec) && !ec && fs::file_size(unified, ec) >= min_size && !ec) {
+        return unified;
+    }
+
     for (const auto &d : get_search_dirs()) {
         fs::path candidates[] = {
             d / "common" / fname,
@@ -176,8 +189,7 @@ bool ToolRequirements::trigger_depth_download(const std::string &encoder) {
             expected_size = 99218434ULL;
         }
 
-        std::vector<fs::path> dirs = get_search_dirs();
-        fs::path dest = dirs.empty() ? fs::current_path() / "common" : dirs[0] / "common";
+        fs::path dest = model_store::get_models_dir();
         std::error_code ec;
         fs::create_directories(dest, ec);
 
@@ -185,29 +197,36 @@ bool ToolRequirements::trigger_depth_download(const std::string &encoder) {
         fs::path target = dest / fname;
         fs::path tmp = dest / (fname + ".tmp");
 
-        DownloadCallback cb;
-        cb.progress_out = &m_depth_download_progress;
-        cb.cancel_flag = &m_depth_cancel;
+        auto *cb = new DownloadCallback();
+        cb->progress_out = &m_depth_download_progress;
+        cb->cancel_flag = &m_depth_cancel;
 
         bool downloaded = false;
         for (const auto &u : urls) {
             if (m_depth_cancel.load()) break;
             m_depth_download_progress.store(0.0f);
+            fs::remove(tmp, ec);
             {
                 std::lock_guard<std::mutex> l(m_depth_mutex);
                 m_depth_status = "Downloading " + fname + "...";
             }
             std::wstring w_url = to_wstring(u);
-            if (SUCCEEDED(URLDownloadToFileW(nullptr, w_url.c_str(), tmp.wstring().c_str(), 0, &cb)) &&
-                fs::exists(tmp, ec) && fs::file_size(tmp, ec) >= (expected_size * 8 / 10)) {
+            if (SUCCEEDED(URLDownloadToFileW(nullptr, w_url.c_str(), tmp.wstring().c_str(), 0, cb)) &&
+                fs::exists(tmp, ec) && !ec && fs::file_size(tmp, ec) >= (expected_size * 8 / 10) && !ec) {
+                const char *exp_sha = model_store::expected_depth_sha256(encoder);
+                if (exp_sha && exp_sha[0] != '\0' && !model_store::verify_file_sha256(tmp, exp_sha)) {
+                    fs::remove(tmp, ec);
+                    continue;
+                }
                 fs::rename(tmp, target, ec);
-                if (!ec && fs::exists(target, ec)) {
+                if (!ec && fs::exists(target, ec) && !ec) {
                     downloaded = true;
                     break;
                 }
             }
             fs::remove(tmp, ec);
         }
+        cb->Release();
 
         {
             std::lock_guard<std::mutex> l(m_depth_mutex);
@@ -245,6 +264,10 @@ bool ToolRequirements::is_lama_model_present() const {
 
 fs::path ToolRequirements::find_lama_model_path() const {
     std::error_code ec;
+    fs::path unified = model_store::get_models_dir() / "big-lama.pt";
+    if (fs::exists(unified, ec) && !ec && fs::file_size(unified, ec) >= model_store::kMinSizeBigLama && !ec) {
+        return unified;
+    }
     for (const auto &d : get_search_dirs()) {
         fs::path candidates[] = {
             d / "common" / "big-lama.pt",
@@ -281,17 +304,16 @@ bool ToolRequirements::trigger_lama_download() {
     }
 
     m_lama_thread = std::thread([this]() {
-        std::vector<fs::path> dirs = get_search_dirs();
-        fs::path dest = dirs.empty() ? fs::current_path() / "common" : dirs[0] / "common";
+        fs::path dest = model_store::get_models_dir();
         std::error_code ec;
         fs::create_directories(dest, ec);
 
         fs::path target = dest / "big-lama.pt";
         fs::path tmp = dest / "big-lama.pt.tmp";
 
-        DownloadCallback cb;
-        cb.progress_out = &m_lama_download_progress;
-        cb.cancel_flag = &m_lama_cancel;
+        auto *cb = new DownloadCallback();
+        cb->progress_out = &m_lama_download_progress;
+        cb->cancel_flag = &m_lama_cancel;
 
         bool downloaded = false;
         const wchar_t *urls[] = {
@@ -303,20 +325,26 @@ bool ToolRequirements::trigger_lama_download() {
         for (auto u : urls) {
             if (m_lama_cancel.load()) break;
             m_lama_download_progress.store(0.0f);
+            fs::remove(tmp, ec);
             {
                 std::lock_guard<std::mutex> l(m_lama_mutex);
                 m_lama_status = "Downloading LaMa Big HD (~196MB)...";
             }
-            if (SUCCEEDED(URLDownloadToFileW(nullptr, u, tmp.wstring().c_str(), 0, &cb)) &&
-                fs::exists(tmp, ec) && fs::file_size(tmp, ec) >= 100000000ULL) {
+            if (SUCCEEDED(URLDownloadToFileW(nullptr, u, tmp.wstring().c_str(), 0, cb)) &&
+                fs::exists(tmp, ec) && !ec && fs::file_size(tmp, ec) >= model_store::kMinSizeBigLama && !ec) {
+                if (!model_store::verify_file_sha256(tmp, model_store::kSha256BigLama)) {
+                    fs::remove(tmp, ec);
+                    continue;
+                }
                 fs::rename(tmp, target, ec);
-                if (!ec && fs::exists(target, ec)) {
+                if (!ec && fs::exists(target, ec) && !ec) {
                     downloaded = true;
                     break;
                 }
             }
             fs::remove(tmp, ec);
         }
+        cb->Release();
 
         {
             std::lock_guard<std::mutex> l(m_lama_mutex);

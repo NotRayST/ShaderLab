@@ -1,4 +1,5 @@
 #include "depth_manager.h"
+#include "model_store.h"
 #include "erase_tool.h"
 #include <fstream>
 #include <iostream>
@@ -432,18 +433,8 @@ bool DepthManager::trigger_model_download(const std::string &encoder) {
                 expected_size = 99218434ULL;
             }
 
-            std::vector<fs::path> search_dirs = get_base_search_dirs();
-            fs::path dest_dir;
+            fs::path dest_dir = model_store::get_models_dir();
             std::error_code ec;
-            for (const auto &d : search_dirs) {
-                if (fs::exists(d / "common", ec) && !ec) {
-                    dest_dir = d / "common";
-                    break;
-                }
-            }
-            if (dest_dir.empty()) {
-                dest_dir = (!search_dirs.empty()) ? (search_dirs[0] / "common") : (fs::current_path() / "common");
-            }
             if (!fs::exists(dest_dir, ec)) {
                 fs::create_directories(dest_dir, ec);
             }
@@ -480,6 +471,13 @@ bool DepthManager::trigger_model_download(const std::string &encoder) {
                 auto cancel_fn = [this]() { return !m_downloading.load(); };
 
                 if (download_file_dynamic(url, temp_file, dest_file, expected_size, progress_fn, cancel_fn)) {
+                    const char *exp_sha = model_store::expected_depth_sha256(encoder);
+                    if (exp_sha && exp_sha[0] != '\0' && !model_store::verify_file_sha256(dest_file, exp_sha)) {
+                        log(2, "SHA-256 verification failed for " + model_fname + ". Removing corrupt file.");
+                        fs::remove(dest_file, ec);
+                        fs::remove(temp_file, ec);
+                        continue;
+                    }
                     log(3, "Model weights downloaded successfully: " + model_fname);
                     {
                         std::lock_guard<std::mutex> lock(m_status_mutex);
@@ -489,6 +487,7 @@ bool DepthManager::trigger_model_download(const std::string &encoder) {
                     success = true;
                     break;
                 } else {
+                    fs::remove(temp_file, ec);
                     log(1, "Source " + std::to_string(url_idx + 1) + " failed. Trying next mirror...");
                 }
             }
@@ -981,6 +980,15 @@ std::wstring DepthManager::find_model_path(const std::string &encoder) const {
         if (enc_w == L"vits") {
             names.push_back(L"depth_anything_v2.pth");
             names.push_back(L"depth anything V2.pth");
+        }
+
+        // Check unified %LOCALAPPDATA%\ShaderLab\models first
+        {
+            fs::path unified = model_store::get_models_dir() / model_fname;
+            if (fs::exists(unified, ec) && !ec && verify_model_file(unified.wstring(), encoder)) {
+                m_cached_model_paths[encoder] = unified.wstring();
+                return unified.wstring();
+            }
         }
 
         std::vector<fs::path> base_dirs = get_base_search_dirs();
