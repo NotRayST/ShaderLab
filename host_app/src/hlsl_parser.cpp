@@ -3289,7 +3289,7 @@ float Luminance(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
     size_t dum = final_str.find("float4 tex2D(sampler2D_dummy) { return 0; }");
     if (dum != std::string::npos) final_str.erase(dum, 43);
 
-    // Strip duplicate declarations of _MainTex_TexelSize if shader already wrote them
+    // Strip duplicate standalone declarations of symbols like `float4 _MainTex_TexelSize;`
     auto strip_dup_decl = [&](const std::string &sym) {
         size_t p = rewritten_cg.find(sym);
         while (p != std::string::npos) {
@@ -3298,8 +3298,13 @@ float Luminance(float3 rgb) { return dot(rgb, float3(0.2126, 0.7152, 0.0722)); }
             size_t le = rewritten_cg.find('\n', p);
             if (le == std::string::npos) le = rewritten_cg.size();
             std::string ln = trim_copy(rewritten_cg.substr(ls, le - ls));
-            if (ln.find(';') != std::string::npos && ln.find('(') == std::string::npos &&
-                (ln.find("float4") == 0 || ln.find("half4") == 0 || ln.find("uniform") == 0)) {
+            const bool is_decl_type = (ln.rfind("float4 ", 0) == 0 || ln.rfind("half4 ", 0) == 0 ||
+                                       ln.rfind("uniform ", 0) == 0 || ln.rfind("fixed4 ", 0) == 0);
+            const bool is_direct_decl = (ln.find('=') == std::string::npos && ln.find('(') == std::string::npos &&
+                                         ln.find(';') != std::string::npos &&
+                                         (ln.find(" " + sym + ";") != std::string::npos ||
+                                          ln.find("\t" + sym + ";") != std::string::npos));
+            if (is_decl_type && is_direct_decl) {
                 rewritten_cg.erase(ls, le - ls);
                 p = rewritten_cg.find(sym, ls);
             } else {
@@ -3400,6 +3405,12 @@ bool parse_godot_gdshader_program(
 
         if (starts_with_word(cleaned, i, "shader_type") || starts_with_word(cleaned, i, "render_mode")) {
             size_t semi = cleaned.find(';', i);
+            std::string stmt = trim_copy(cleaned.substr(i, (semi != std::string::npos ? semi : cleaned.size()) - i));
+            if (starts_with_word(stmt, 0, "shader_type") && stmt.find("canvas_item") == std::string::npos) {
+                warnings.push_back("Godot shader_type '" + stmt + "' is not canvas_item; results may be incomplete.");
+            } else if (starts_with_word(stmt, 0, "render_mode")) {
+                warnings.push_back("Godot directive ignored: " + stmt);
+            }
             i = (semi != std::string::npos) ? semi + 1 : cleaned.size();
             continue;
         }
@@ -3630,6 +3641,10 @@ static float4 COLOR;
 
     // Fix parameterless `void __sl_godot_fragment_body()` references to globals cleanly in D3D11
     // Note: module-level `static` variables mutated in void fragment() compile validly in FXC PS!
+    if (hlsl.find("__sl_godot_fragment_body") == std::string::npos) {
+        warnings.push_back("Godot shader does not define fragment(); using pass-through output.");
+        full << "\nvoid __sl_godot_fragment_body() {}\n";
+    }
     full << "\n" << hlsl << "\n";
     full << R"HLSL(
 void __ShaderLabGodotVS(in uint id : SV_VertexID, out float4 pos : SV_Position, out float2 uv : TEXCOORD0)

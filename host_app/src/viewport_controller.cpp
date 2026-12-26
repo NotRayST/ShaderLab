@@ -840,7 +840,7 @@ void ViewportController::sync_from_block(const SharedControlBlock *block) {
     if (!block) return;
     m_transform.angle = block->view_angle;
     m_raw_angle = block->view_raw_angle;
-    m_transform.zoom = block->view_zoom > 0.0f ? block->view_zoom : 1.0f;
+    m_transform.zoom = std::clamp(block->view_zoom > 0.0f ? block->view_zoom : 1.0f, 0.25f, 32.0f);
     m_transform.pan_x = static_cast<float>(block->view_pan[0]);
     m_transform.pan_y = static_cast<float>(block->view_pan[1]);
 

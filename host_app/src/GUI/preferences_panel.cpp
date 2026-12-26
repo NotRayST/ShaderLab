@@ -587,6 +587,7 @@ bool save_preferences_json(const AppPreferences &prefs, const std::wstring &path
 
     std::ostringstream ss;
     ss << "{\n";
+    ss << "  \"schema_version\": 1,\n";
     ss << "  \"theme_preset\": " << prefs.theme_preset << ",\n";
     write_rgba_json(ss, "col_window_bg", prefs.col_window_bg);
     write_rgba_json(ss, "col_apron_bg", prefs.col_apron_bg);
@@ -614,12 +615,25 @@ bool save_preferences_json(const AppPreferences &prefs, const std::wstring &path
     ss << "  \"autosave_interval_min\": " << prefs.autosave_interval_min << "\n";
     ss << "}\n";
 
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) return false;
-    const std::string data = ss.str();
-    out.write(data.data(), data.size());
-    out.flush();
-    return out.good();
+    std::string data = ss.str();
+    fs::path tmp = p;
+    tmp += L".tmp." + std::to_wstring(GetCurrentProcessId());
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp, ec);
+            return false;
+        }
+    }
+    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(tmp, ec);
+        return false;
+    }
+    return true;
 }
 
 bool load_preferences_json(ID3D11Device *device, AppPreferences &prefs, const std::wstring &path) {
@@ -650,20 +664,25 @@ bool load_preferences_json(ID3D11Device *device, AppPreferences &prefs, const st
     read_rgba_json(json, "col_border", prefs.col_border);
     read_rgba_json(json, "col_tab_line", prefs.col_tab_line);
 
-    prefs.ui_rounding = std::clamp(read_float_key(json, "ui_rounding", prefs.ui_rounding), 0.0f, 12.0f);
-    prefs.ui_border_size = std::clamp(read_float_key(json, "ui_border_size", prefs.ui_border_size), 0.0f, 4.0f);
+    auto clamp_finite = [](float v, float lo, float hi, float def) {
+        if (!std::isfinite(v)) return def;
+        return std::clamp(v, lo, hi);
+    };
+
+    prefs.ui_rounding = clamp_finite(read_float_key(json, "ui_rounding", prefs.ui_rounding), 0.0f, 12.0f, 4.0f);
+    prefs.ui_border_size = clamp_finite(read_float_key(json, "ui_border_size", prefs.ui_border_size), 0.0f, 4.0f, 1.0f);
 
     prefs.panel_texture_path = str_utils::utf8_to_wide(read_str_key(json, "panel_texture_path"));
     prefs.panel_texture_mode = std::clamp(read_int_key(json, "panel_texture_mode", 0), 0, 2);
-    prefs.panel_texture_opacity = std::clamp(read_float_key(json, "panel_texture_opacity", 0.25f), 0.0f, 1.0f);
-    prefs.panel_texture_scale = std::clamp(read_float_key(json, "panel_texture_scale", 1.0f), 0.25f, 4.0f);
+    prefs.panel_texture_opacity = clamp_finite(read_float_key(json, "panel_texture_opacity", 0.25f), 0.0f, 1.0f, 0.25f);
+    prefs.panel_texture_scale = clamp_finite(read_float_key(json, "panel_texture_scale", 1.0f), 0.25f, 4.0f, 1.0f);
 
     prefs.apron_texture_path = str_utils::utf8_to_wide(read_str_key(json, "apron_texture_path"));
     prefs.apron_texture_mode = std::clamp(read_int_key(json, "apron_texture_mode", 0), 0, 2);
-    prefs.apron_texture_opacity = std::clamp(read_float_key(json, "apron_texture_opacity", 0.25f), 0.0f, 1.0f);
-    prefs.apron_texture_scale = std::clamp(read_float_key(json, "apron_texture_scale", 1.0f), 0.25f, 4.0f);
+    prefs.apron_texture_opacity = clamp_finite(read_float_key(json, "apron_texture_opacity", 0.25f), 0.0f, 1.0f, 0.25f);
+    prefs.apron_texture_scale = clamp_finite(read_float_key(json, "apron_texture_scale", 1.0f), 0.25f, 4.0f, 1.0f);
 
-    prefs.checker_size = std::clamp(read_float_key(json, "checker_size", 16.0f), 4.0f, 64.0f);
+    prefs.checker_size = clamp_finite(read_float_key(json, "checker_size", 16.0f), 4.0f, 64.0f, 16.0f);
     read_rgba_json(json, "checker_col_a", prefs.checker_col_a);
     read_rgba_json(json, "checker_col_b", prefs.checker_col_b);
 

@@ -581,7 +581,12 @@ bool DepthManager::trigger_model_download_and_estimate(
         m_pending_estimate.smooth_radius = smooth_radius;
         m_pending_estimate.smooth_eps = smooth_eps;
     }
-    return trigger_model_download(model_encoder);
+    if (!trigger_model_download(model_encoder)) {
+        std::lock_guard<std::mutex> plock(m_pending_mutex);
+        m_pending_estimate.active = false;
+        return false;
+    }
+    return true;
 }
 
 void DepthManager::invalidate_model_cache() {
@@ -765,15 +770,25 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
             std::vector<wchar_t> pip_buf(pip_boot_cmd.begin(), pip_boot_cmd.end());
             pip_buf.push_back(L'\0');
 
+            bool pip_ok = false;
             if (CreateProcessW(nullptr, pip_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &pip_si, &pip_pi)) {
                 DWORD wait_res = WaitForSingleObject(pip_pi.hProcess, 60000);
                 if (wait_res == WAIT_TIMEOUT) {
                     TerminateProcess(pip_pi.hProcess, 1);
+                } else {
+                    DWORD exit_code = 1;
+                    if (GetExitCodeProcess(pip_pi.hProcess, &exit_code) && exit_code == 0) {
+                        pip_ok = true;
+                    }
                 }
                 CloseHandle(pip_pi.hProcess);
                 CloseHandle(pip_pi.hThread);
             }
             fs::remove(get_pip_path, ec);
+            if (!pip_ok) {
+                log(2, "pip bootstrap failed or timed out during portable Python provisioning");
+                return false;
+            }
         }
 
         if (fs::exists(py_exe, ec)) {

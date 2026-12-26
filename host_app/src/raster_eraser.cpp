@@ -66,7 +66,7 @@ void RasterEraser::paint_segment(std::vector<uint8_t> &io_layer_rgba, const ImVe
     const float abx = p1.x - p0.x;
     const float aby = p1.y - p0.y;
     const float ab_len2 = abx * abx + aby * aby;
-    const float inner_r = radius * std::clamp(brush_hardness, 0.0f, 0.999f);
+    const float inner_r = radius * std::clamp(brush_hardness, 0.0f, 1.0f);
     const float feather_span = (std::max)(0.001f, radius - inner_r);
 
     bool any_modified = false;

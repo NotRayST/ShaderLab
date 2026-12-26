@@ -348,9 +348,7 @@ bool TextToolEngine::initialize() {
     if (!ensure_factories()) return false;
     refresh_system_fonts();
 
-    std::string initial = m_settings.text_utf8;
-    std::memset(m_text_edit_buf, 0, sizeof(m_text_edit_buf));
-    std::snprintf(m_text_edit_buf, sizeof(m_text_edit_buf), "%s", initial.c_str());
+    m_text_edit_buf = m_settings.text_utf8;
     m_text_buf_synced = true;
 
     m_initialized = true;
@@ -436,6 +434,16 @@ bool TextToolEngine::rasterize_text_rgba(
     const float font_dip = clamped_pt * (96.0f / 72.0f);
     const std::wstring family = style.font_family.empty() ? L"Segoe UI" : style.font_family;
 
+    auto contains_rtl = [](const std::wstring &s) -> bool {
+        for (wchar_t ch : s) {
+            if ((ch >= 0x0590 && ch <= 0x08FF) || (ch >= 0xFB50 && ch <= 0xFDFF) || (ch >= 0xFE70 && ch <= 0xFEFF)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool is_rtl = contains_rtl(wtext);
+
     ComPtr<IDWriteTextFormat> text_format;
     HRESULT hr = m_dwrite_factory->CreateTextFormat(
         family.c_str(),
@@ -444,10 +452,12 @@ bool TextToolEngine::rasterize_text_rgba(
         style.font_italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
         font_dip,
-        L"en-us",
+        is_rtl ? L"" : L"en-us",
         &text_format
     );
     if (FAILED(hr) || !text_format) return false;
+
+    text_format->SetReadingDirection(is_rtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 
     DWRITE_TEXT_ALIGNMENT dalign = DWRITE_TEXT_ALIGNMENT_LEADING;
     if (style.text_align == 1) dalign = DWRITE_TEXT_ALIGNMENT_CENTER;
@@ -469,6 +479,7 @@ bool TextToolEngine::rasterize_text_rgba(
         &layout
     );
     if (FAILED(hr) || !layout) return false;
+    layout->SetReadingDirection(is_rtl ? DWRITE_READING_DIRECTION_RIGHT_TO_LEFT : DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
 
     const DWRITE_TEXT_RANGE full_range{ 0u, static_cast<UINT32>(wtext.size()) };
     layout->SetUnderline(style.font_underline ? TRUE : FALSE, full_range);
@@ -755,8 +766,7 @@ void TextToolEngine::sync_settings_from_layer(const DocumentLayer &layer) {
     m_settings.shadow_blur = layer.shadow_blur;
     std::memcpy(m_settings.shadow_color, layer.shadow_color, sizeof(m_settings.shadow_color));
 
-    std::memset(m_text_edit_buf, 0, sizeof(m_text_edit_buf));
-    std::snprintf(m_text_edit_buf, sizeof(m_text_edit_buf), "%s", m_settings.text_utf8.c_str());
+    m_text_edit_buf = m_settings.text_utf8;
     m_text_buf_synced = true;
 #else
     (void)layer;
@@ -819,8 +829,7 @@ void TextToolEngine::render_text_tab(
         initialize();
     }
     if (!m_text_buf_synced) {
-        std::memset(m_text_edit_buf, 0, sizeof(m_text_edit_buf));
-        std::snprintf(m_text_edit_buf, sizeof(m_text_edit_buf), "%s", m_settings.text_utf8.c_str());
+        m_text_edit_buf = m_settings.text_utf8;
         m_text_buf_synced = true;
     }
 
@@ -831,9 +840,19 @@ void TextToolEngine::render_text_tab(
 
     bool changed = false;
 
-    // Text Content input (compact height so Font, Size, Style & Align fit comfortably at 1440x900)
+    // Text Content input (dynamic UTF-8 buffer — avoids 8KB mid-codepoint truncation)
     ImGui::TextUnformatted("Content");
-    if (ImGui::InputTextMultiline("##text_content", m_text_edit_buf, sizeof(m_text_edit_buf), ImVec2(-1.0f, 40.0f))) {
+    if (m_text_edit_buf.capacity() < 256) m_text_edit_buf.reserve(256);
+    auto resize_cb = [](ImGuiInputTextCallbackData *data) -> int {
+        if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+            auto *str = static_cast<std::string *>(data->UserData);
+            str->resize(static_cast<size_t>(data->BufTextLen));
+            data->Buf = str->data();
+        }
+        return 0;
+    };
+    if (ImGui::InputTextMultiline("##text_content", m_text_edit_buf.data(), m_text_edit_buf.capacity() + 1,
+                                  ImVec2(-1.0f, 40.0f), ImGuiInputTextFlags_CallbackResize, resize_cb, &m_text_edit_buf)) {
         m_settings.text_utf8 = m_text_edit_buf;
         changed = true;
     }

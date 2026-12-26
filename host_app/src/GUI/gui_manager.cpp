@@ -1667,351 +1667,6 @@ void GuiManager::begin_frame() {
     ImGui::NewFrame();
 }
 
-void GuiManager::render_tool_options_bar(float x_offset, float top_offset, float width, float height,
-                                         uint32_t img_w, uint32_t img_h) {
-    ImGui::SetNextWindowPos(ImVec2(x_offset, top_offset));
-    ImGui::SetNextWindowSize(ImVec2(width, height));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 3.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
-
-    constexpr ImGuiWindowFlags kFlags =
-        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoCollapse;
-
-    if (ImGui::Begin("##ToolOptionsContextBar", nullptr, kFlags)) {
-        ImGui::AlignTextToFramePadding();
-
-        switch (m_active_tool) {
-        case ActiveTool::Move: {
-            ImGui::TextUnformatted("Move (V)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("|");
-            ImGui::SameLine();
-            ImGui::TextUnformatted("X:");
-            ImGui::SameLine(0.0f, 4.0f);
-
-            float prev_ox = m_active_layer_view.offset_x;
-            float ox = prev_ox;
-            float prev_oy = m_active_layer_view.offset_y;
-            float oy = prev_oy;
-            ImGui::SetNextItemWidth(76.0f);
-            ImGui::BeginDisabled(m_active_layer_view.lock_position);
-            if (ImGui::DragFloat("##move_x", &ox, 1.0f, -8192.0f, 8192.0f, "%.1f px")) {
-                notify_before_edit("Move Layer", "move_drag_x");
-                m_active_layer_view.offset_x = ox;
-                m_has_pending_abs_offset = true;
-                m_pending_abs_offset_x = ox;
-                m_pending_abs_offset_y = oy;
-                if (on_set_layer_offset) on_set_layer_offset(ox, oy);
-                mark_active_document_dirty();
-            }
-            register_dom_last_item("move_input_x", "X Offset", "slider", false, !m_active_layer_view.lock_position);
-
-            ImGui::SameLine();
-            ImGui::TextUnformatted("Y:");
-            ImGui::SameLine(0.0f, 4.0f);
-            ImGui::SetNextItemWidth(76.0f);
-            if (ImGui::DragFloat("##move_y", &oy, 1.0f, -8192.0f, 8192.0f, "%.1f px")) {
-                notify_before_edit("Move Layer", "move_drag_y");
-                m_active_layer_view.offset_y = oy;
-                m_has_pending_abs_offset = true;
-                m_pending_abs_offset_x = ox;
-                m_pending_abs_offset_y = oy;
-                if (on_set_layer_offset) on_set_layer_offset(ox, oy);
-                mark_active_document_dirty();
-            }
-            register_dom_last_item("move_input_y", "Y Offset", "slider", false, !m_active_layer_view.lock_position);
-
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Center Layer")) {
-                notify_before_edit("Center Layer");
-                m_active_layer_view.offset_x = 0.0f;
-                m_active_layer_view.offset_y = 0.0f;
-                m_req_center_layer = true;
-                if (on_center_layer) on_center_layer();
-                mark_active_document_dirty();
-            }
-            register_dom_last_item("move_btn_center", "Center Layer", "button", false, !m_active_layer_view.lock_position);
-            ImGui::EndDisabled();
-
-            ImGui::SameLine();
-            ImGui::Checkbox("Show Layer Bounds", &m_show_layer_bounds);
-            register_dom_last_item("move_chk_bounds", "Show Layer Bounds", "checkbox", m_show_layer_bounds, true);
-
-            if (m_active_layer_view.lock_position) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.35f, 1.0f), "(Position Locked)");
-            }
-            break;
-        }
-
-        case ActiveTool::Rotate: {
-            ImGui::TextUnformatted("Rotate (R)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("|");
-            ImGui::SameLine();
-            ImGui::TextUnformatted("Angle:");
-            ImGui::SameLine(0.0f, 4.0f);
-
-            const float base_quad = std::round(HorizonAlignState::normalize_angle_signed180(m_last_angle) / 90.0f) * 90.0f;
-            float fine_angle = HorizonAlignState::normalize_angle_signed180(m_last_angle - base_quad);
-            ImGui::SetNextItemWidth(135.0f);
-            if (ImGui::SliderFloat("##rot_angle", &fine_angle, -45.0f, 45.0f, "%.2f deg")) {
-                apply_rotation_delta(base_quad + fine_angle, "Rotate", "rot_slider_top");
-            }
-            m_is_dragging_angle_slider = ImGui::IsItemActive();
-            register_dom_last_item("rot_slider_angle", "Angle", "slider", m_is_dragging_angle_slider, true);
-
-            ImGui::SameLine();
-            if (ImGui::SmallButton("90 CCW")) {
-                apply_rotation_delta(m_last_angle - 90.0f, "Rotate 90 CCW");
-            }
-            register_dom_last_item("rot_btn_ccw90", "90 CCW", "button", false, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("90 CW")) {
-                apply_rotation_delta(m_last_angle + 90.0f, "Rotate 90 CW");
-            }
-            register_dom_last_item("rot_btn_cw90", "90 CW", "button", false, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("Flip H")) {
-                notify_before_edit("Flip Horizontal");
-                m_horizon_state.flip_horizontal = !m_horizon_state.flip_horizontal;
-                m_req_flip_horizontal = true;
-                if (on_flip_layer) on_flip_layer(true, false);
-                mark_active_document_dirty();
-            }
-            register_dom_last_item("rot_btn_flip_h", "Flip H", "button", m_horizon_state.flip_horizontal, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("Flip V")) {
-                notify_before_edit("Flip Vertical");
-                m_horizon_state.flip_vertical = !m_horizon_state.flip_vertical;
-                m_req_flip_vertical = true;
-                if (on_flip_layer) on_flip_layer(false, true);
-                mark_active_document_dirty();
-            }
-            register_dom_last_item("rot_btn_flip_v", "Flip V", "button", m_horizon_state.flip_vertical, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("Reset")) {
-                apply_rotation_delta(0.0f, "Reset Rotation");
-                m_horizon_state.flip_horizontal = false;
-                m_horizon_state.flip_vertical = false;
-            }
-            register_dom_last_item("rot_btn_reset", "Reset", "button", false, true);
-
-            ImGui::SameLine();
-            if (ImGui::Checkbox("Constrain to Image", &m_horizon_state.auto_scale_to_fit)) {
-                m_req_set_viewport_angle = true;
-                m_target_viewport_angle = m_last_angle;
-                if (on_rotate_apply) on_rotate_apply(m_last_angle, m_horizon_state.auto_scale_to_fit);
-            }
-            register_dom_last_item("rot_chk_constrain", "Constrain to Image", "checkbox", m_horizon_state.auto_scale_to_fit, true);
-            break;
-        }
-
-        case ActiveTool::Crop: {
-            ImGui::TextUnformatted("Crop (C)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("|");
-            ImGui::SameLine();
-            ImGui::TextUnformatted("Preset:");
-            ImGui::SameLine(0.0f, 4.0f);
-
-            const char *preset_names[CropToolState::kPresetCount] = {
-                "Freeform (Unconstrained)",
-                "Original Ratio",
-                "1:1 (Square)",
-                "16:9 (Widescreen)",
-                "9:16 (Vertical / Reel)",
-                "4:3 (Standard Photo)",
-                "3:2 (35mm DSLR)",
-                "4:5 (Portrait Social)",
-                "21:9 (Ultrawide Cinema)"
-            };
-            int preset_idx = static_cast<int>(m_crop_state.preset);
-            ImGui::SetNextItemWidth(160.0f);
-            if (ImGui::Combo("##crop_preset", &preset_idx, preset_names, CropToolState::kPresetCount)) {
-                m_crop_state.preset = static_cast<CropToolState::Preset>(preset_idx);
-                m_crop_state.aspect_swapped = false;
-                m_crop_state.apply_preset_ratio(img_w, img_h);
-            }
-            register_dom_last_item("crop_combo_preset", CropToolState::get_preset_name(m_crop_state.preset), "combo", false, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("Swap W/H")) {
-                m_crop_state.swap_orientation(img_w, img_h);
-            }
-            register_dom_last_item("crop_btn_swap", "Swap W/H", "button", m_crop_state.aspect_swapped, true);
-
-            ImGui::SameLine();
-            const auto prect = m_crop_state.get_pixel_rect(img_w, img_h);
-            ImGui::Text("%dx%d", prect.w, prect.h);
-
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Reset")) {
-                m_crop_state.reset(img_w, img_h);
-            }
-            register_dom_last_item("crop_btn_reset", "Reset", "button", false, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("Cancel (Esc)")) {
-                cancel_crop_tool();
-            }
-            register_dom_last_item("crop_btn_cancel", "Cancel (Esc)", "button", false, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.50f, 0.30f, 0.95f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.62f, 0.38f, 1.00f));
-            if (ImGui::SmallButton("Apply Crop (Enter)")) {
-                trigger_apply_crop();
-            }
-            ImGui::PopStyleColor(2);
-            register_dom_last_item("crop_btn_apply", "Apply Crop (Enter)", "button", false, img_w > 0 && img_h > 0);
-            break;
-        }
-
-        case ActiveTool::RasterErase: {
-            ImGui::TextUnformatted("Eraser (E)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("|");
-            ImGui::SameLine();
-
-            ImGui::TextUnformatted("Size:");
-            ImGui::SameLine(0.0f, 4.0f);
-            ImGui::SetNextItemWidth(110.0f);
-            ImGui::SliderFloat("##eraser_size", &m_raster_eraser.brush_size, 1.0f, 500.0f, "%.0f px");
-            register_dom_last_item("eraser_slider_size", "Brush Size", "slider", ImGui::IsItemActive(), true);
-
-            ImGui::SameLine();
-            ImGui::TextUnformatted("Hardness:");
-            ImGui::SameLine(0.0f, 4.0f);
-            float hard_pct = m_raster_eraser.brush_hardness * 100.0f;
-            ImGui::SetNextItemWidth(95.0f);
-            if (ImGui::SliderFloat("##eraser_hard", &hard_pct, 0.0f, 100.0f, "%.0f%%")) {
-                m_raster_eraser.brush_hardness = std::clamp(hard_pct * 0.01f, 0.0f, 1.0f);
-            }
-            register_dom_last_item("eraser_slider_hardness", "Hardness", "slider", ImGui::IsItemActive(), true);
-
-            ImGui::SameLine();
-            ImGui::TextUnformatted("Opacity:");
-            ImGui::SameLine(0.0f, 4.0f);
-            float opac_pct = m_raster_eraser.brush_opacity * 100.0f;
-            ImGui::SetNextItemWidth(95.0f);
-            if (ImGui::SliderFloat("##eraser_opac", &opac_pct, 1.0f, 100.0f, "%.0f%%")) {
-                m_raster_eraser.brush_opacity = std::clamp(opac_pct * 0.01f, 0.01f, 1.0f);
-            }
-            register_dom_last_item("eraser_slider_opacity", "Opacity", "slider", ImGui::IsItemActive(), true);
-
-            if (m_active_layer_view.lock_pixels || m_active_layer_view.lock_alpha) {
-                ImGui::SameLine();
-                ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "(Layer Alpha/Pixels Locked)");
-            }
-            break;
-        }
-
-        case ActiveTool::AiInpaint: {
-            ImGui::TextUnformatted("AI Object Erase (J)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("|");
-            ImGui::SameLine();
-
-            ImGui::TextUnformatted("Radius:");
-            ImGui::SameLine(0.0f, 4.0f);
-            ImGui::SetNextItemWidth(100.0f);
-            if (ImGui::SliderFloat("##inpaint_radius", &m_erase_radius, 2.0f, 256.0f, "%.0f px")) {
-                EraseTool::get().brush_radius = m_erase_radius;
-            }
-            register_dom_last_item("erase_slider_radius", "Brush Radius", "slider", ImGui::IsItemActive(), true);
-
-            ImGui::SameLine();
-            ImGui::Checkbox("Subtract (-)", &m_erase_subtract);
-            register_dom_last_item("erase_checkbox_subtract", "Subtract", "checkbox", m_erase_subtract, true);
-
-            ImGui::SameLine();
-            ImGui::Checkbox("Auto-apply", &EraseTool::get().auto_apply);
-            register_dom_last_item("erase_checkbox_auto_apply", "Auto-apply", "checkbox", EraseTool::get().auto_apply, true);
-
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Clear")) {
-                notify_before_edit("Clear Mask");
-                clear_erase_strokes();
-                m_req_clear_mask = true;
-            }
-            register_dom_last_item("erase_btn_clear", "Clear", "button", false, true);
-
-            ImGui::SameLine(0.0f, 4.0f);
-            const bool can_inpaint = EraseTool::get().has_mask_edits() && !EraseTool::get().is_processing();
-            ImGui::BeginDisabled(!can_inpaint);
-            if (ImGui::SmallButton("Erase Object")) {
-                request_inpaint();
-            }
-            ImGui::EndDisabled();
-            register_dom_last_item("erase_btn_inpaint", "Erase Object", "button", false, can_inpaint);
-            break;
-        }
-
-        case ActiveTool::Text:
-            ImGui::TextUnformatted("Text Tool (T)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("| Click anywhere on the canvas to place or edit a DirectWrite text layer.");
-            break;
-
-        case ActiveTool::Upscale:
-            ImGui::TextUnformatted("AI Upscaler (U)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("| Choose Real-ESRGAN / RealPLKSR model and factor (2x / 4x) in the Upscale tab.");
-            break;
-
-        case ActiveTool::Depth:
-            ImGui::TextUnformatted("3D Depth (D)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("|");
-            ImGui::SameLine();
-            ImGui::Checkbox("Invert Depth", &m_depth_invert);
-            register_dom_last_item("depth_chk_invert", "Invert Depth", "checkbox", m_depth_invert, true);
-            break;
-
-        case ActiveTool::Split:
-            ImGui::TextUnformatted("Split Compare (B)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("|");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Center Divider")) {
-                m_before_after_split = 0.0f;
-            }
-            register_dom_last_item("split_btn_center", "Center Divider", "button", false, true);
-            ImGui::SameLine();
-            ImGui::TextDisabled("Drag the vertical amber bar on the canvas.");
-            break;
-
-        case ActiveTool::Hand:
-        default:
-            ImGui::TextUnformatted("Hand Tool (H)");
-            ImGui::SameLine();
-            ImGui::TextDisabled("| Drag to pan, scroll to zoom");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Fit")) m_req_fit_view = true;
-            register_dom_last_item("opt_fit", "Fit", "button", false, true);
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("100%")) m_req_100_view = true;
-            register_dom_last_item("opt_100", "100%", "button", false, true);
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("200%")) m_req_200_view = true;
-            register_dom_last_item("opt_200", "200%", "button", false, true);
-            ImGui::SameLine();
-            ImGui::Checkbox("Static Zoom", &m_static_zoom);
-            register_dom_last_item("opt_static_zoom", "Static Zoom", "checkbox", m_static_zoom, true);
-            break;
-        }
-    }
-    ImGui::End();
-    ImGui::PopStyleVar(3);
-}
-
 void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
                         uint32_t img_w, uint32_t img_h,
                         float zoom_level, float pan_x, float pan_y) {
@@ -2215,47 +1870,53 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
     }
 
     bool shortcuts_open = true;
-    if (ImGui::BeginPopupModal("Keyboard Shortcuts", &shortcuts_open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::PushTextWrapPos(380.0f);
+    ImVec2 disp = ImGui::GetIO().DisplaySize;
+    float modal_w = (std::min)(520.0f, (std::max)(340.0f, disp.x - 40.0f));
+    float modal_h = (std::min)(500.0f, (std::max)(280.0f, disp.y - 60.0f));
+    ImGui::SetNextWindowSize(ImVec2(modal_w, modal_h), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Keyboard Shortcuts", &shortcuts_open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove)) {
         ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_CheckMark), "Keyboard Shortcuts Reference");
         ImGui::Separator();
+        float footer_h = 34.0f;
+        ImGui::BeginChild("##ShortcutsScroll", ImVec2(-1.0f, -footer_h), false);
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted("Tools:");
-        ImGui::BulletText("V: Move Layer Tool (Arrows: nudge, Shift+Drag: constrain)");
-        ImGui::BulletText("H: Hand / Pan Tool");
-        ImGui::BulletText("R: Rotate & Horizon Align Tool");
-        ImGui::BulletText("C: Crop Tool");
-        ImGui::BulletText("E: Raster Alpha Eraser Tool");
-        ImGui::BulletText("J: AI Object Erase (LaMa)");
-        ImGui::BulletText("T: System Font Text Tool");
-        ImGui::BulletText("U: AI Upscaler Tool");
-        ImGui::BulletText("D: 3D Depth Peek (Hold)");
-        ImGui::BulletText("B: Split Before / After Compare");
-        ImGui::BulletText("\\: Master Bypass");
-        ImGui::BulletText("Tab: Show / Hide Side Panels");
+        BulletTextWrapped("V: Move Layer Tool (Arrows: nudge, Shift+Drag: constrain)");
+        BulletTextWrapped("H: Hand / Pan Tool");
+        BulletTextWrapped("R: Rotate & Horizon Align Tool");
+        BulletTextWrapped("C: Crop Tool");
+        BulletTextWrapped("E: Raster Alpha Eraser Tool");
+        BulletTextWrapped("J: AI Object Erase (LaMa)");
+        BulletTextWrapped("T: System Font Text Tool");
+        BulletTextWrapped("U: AI Upscaler Tool");
+        BulletTextWrapped("D: 3D Depth Peek (Hold)");
+        BulletTextWrapped("B: Split Before / After Compare");
+        BulletTextWrapped("\\: Master Bypass");
+        BulletTextWrapped("Tab: Show / Hide Side Panels");
         ImGui::Spacing();
         ImGui::TextUnformatted("Project, Edit & View:");
-        ImGui::BulletText("Ctrl + N: New Blank Image");
-        ImGui::BulletText("Ctrl + O: Open Image / Project");
-        ImGui::BulletText("Ctrl + S / Ctrl+Shift+S: Save / Save As (.shaderlab)");
-        ImGui::BulletText("Ctrl + E / Ctrl+Shift+E: Export / Export As Image");
-        ImGui::BulletText("Ctrl + W / Middle-Click: Close Tab");
-        ImGui::BulletText("Ctrl + Tab / Ctrl+Shift+Tab: Next / Previous Tab");
-        ImGui::BulletText("Ctrl + Z / Ctrl + Y: Undo / Redo");
-        ImGui::BulletText("Ctrl + ,: Preferences");
-        ImGui::BulletText("Space + Drag: Hand Pan");
-        ImGui::BulletText("Ctrl + 0 / 1 / 2: Fit / 100% / 200%");
-        ImGui::BulletText("Ctrl + + / Ctrl + -: Zoom In / Out");
-        ImGui::BulletText("Home: Reset View");
-        ImGui::BulletText("F1: Keyboard Shortcuts | F5: Reload Shaders | F11: Fullscreen");
-        ImGui::BulletText("[ / ]: Decrease / Increase Brush Size");
-        ImGui::BulletText("Right-Click / Alt: Subtract AI Inpaint Mask");
-        ImGui::BulletText("Enter: Apply Crop / Run AI Inpaint");
-        ImGui::BulletText("Esc: Cancel Crop / Clear Mask / Close Modal");
-        ImGui::BulletText("Alt + F4: Exit");
+        BulletTextWrapped("Ctrl + N: New Blank Image");
+        BulletTextWrapped("Ctrl + O: Open Image / Project");
+        BulletTextWrapped("Ctrl + S / Ctrl+Shift+S: Save / Save As (.shaderlab)");
+        BulletTextWrapped("Ctrl + E / Ctrl+Shift+E: Export / Export As Image");
+        BulletTextWrapped("Ctrl + W / Middle-Click: Close Tab");
+        BulletTextWrapped("Ctrl + Tab / Ctrl+Shift+Tab: Next / Previous Tab");
+        BulletTextWrapped("Ctrl + Z / Ctrl + Y: Undo / Redo");
+        BulletTextWrapped("Ctrl + ,: Preferences");
+        BulletTextWrapped("Space + Drag: Hand Pan");
+        BulletTextWrapped("Ctrl + 0 / 1 / 2: Fit / 100% / 200%");
+        BulletTextWrapped("Ctrl + + / Ctrl + -: Zoom In / Out");
+        BulletTextWrapped("Home: Reset View");
+        BulletTextWrapped("F1: Keyboard Shortcuts | F5: Reload Shaders | F11: Fullscreen");
+        BulletTextWrapped("[ / ]: Decrease / Increase Brush Size");
+        BulletTextWrapped("Right-Click / Alt: Subtract AI Inpaint Mask");
+        BulletTextWrapped("Enter: Apply Crop / Run AI Inpaint");
+        BulletTextWrapped("Esc: Cancel Crop / Clear Mask / Close Modal");
+        BulletTextWrapped("Alt + F4: Exit");
         ImGui::PopTextWrapPos();
-        ImGui::Spacing();
+        ImGui::EndChild();
         ImGui::Separator();
-        ImGui::Spacing();
         if (ImGui::Button("Close", ImVec2(-1.0f, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
             ImGui::CloseCurrentPopup();
         }

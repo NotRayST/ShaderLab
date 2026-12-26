@@ -173,24 +173,28 @@ void render_menu_bar(GuiManager &gui) {
             }
             if (ImGui::MenuItem("Import Raw HLSL (.hlsl)...")) {
                 std::wstring path;
-                if (open_file_dialog(gui.m_hwnd, L"HLSL Files (*.hlsl)\0*.hlsl\0All Files (*.*)\0*.*\0", path)) {
+                if (open_file_dialog(gui.m_hwnd, L"Shader Files (*.fx;*.shader;*.gdshader;*.hlsl)\0*.fx;*.shader;*.gdshader;*.hlsl\0All Files (*.*)\0*.*\0", path)) {
                     gui.m_req_add_shader = true;
                     gui.m_add_shader_path = path;
                 }
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Enable All Shaders")) {
+                auto &fx_list = gui.m_edit_layer_effects ? gui.m_layer_effects : gui.m_effects;
                 gui.notify_before_edit("Enable All Shaders");
-                for (auto &fx : gui.m_effects) {
+                for (auto &fx : fx_list) {
                     fx.enabled = true;
                 }
+                if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
                 gui.mark_active_document_dirty();
             }
             if (ImGui::MenuItem("Disable All Shaders")) {
+                auto &fx_list = gui.m_edit_layer_effects ? gui.m_layer_effects : gui.m_effects;
                 gui.notify_before_edit("Disable All Shaders");
-                for (auto &fx : gui.m_effects) {
+                for (auto &fx : fx_list) {
                     fx.enabled = false;
                 }
+                if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
                 gui.mark_active_document_dirty();
             }
             ImGui::Separator();

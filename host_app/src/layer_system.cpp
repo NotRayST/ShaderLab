@@ -536,8 +536,13 @@ bool LayerStack::reorder_layer(int from_index, int to_index) {
 
 bool LayerStack::crop_all_layers(uint32_t crop_x, uint32_t crop_y, uint32_t crop_w, uint32_t crop_h, ID3D11Device *device) {
     if (crop_w == 0 || crop_h == 0) return false;
+    if (crop_w > 16384 || crop_h > 16384) return false;
 
+    int cropped_count = 0;
     for (auto &layer : layers) {
+        if (layer.lock_pixels) {
+            continue;
+        }
         if (layer.width == 0 || layer.height == 0 || layer.rgba_pixels.size() != static_cast<size_t>(layer.width) * layer.height * 4) {
             continue;
         }
@@ -616,11 +621,17 @@ bool LayerStack::crop_all_layers(uint32_t crop_x, uint32_t crop_y, uint32_t crop
         layer.scale_x = 1.0f;
         layer.scale_y = 1.0f;
         layer.rotation_deg = 0.0f;
+        layer.is_text_layer = false; // Cropped text pixels can no longer be cleanly re-edited as uncropped text
         layer.rgba_pixels = std::move(cropped);
         layer.mark_dirty();
         if (device) {
             layer.sync_to_gpu(device);
         }
+        ++cropped_count;
+    }
+
+    if (cropped_count == 0 && !layers.empty()) {
+        return false;
     }
 
     doc_width = crop_w;
@@ -925,7 +936,10 @@ bool LayerCompositor::readback_texture_rgba(
         return false;
     }
 
-    bool is_bgra = (src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    bool is_bgra = (src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                    src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                    src_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                    src_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
     out_w = src_desc.Width;
     out_h = src_desc.Height;
     out_rgba.resize(static_cast<size_t>(out_w) * out_h * 4);

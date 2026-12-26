@@ -65,15 +65,18 @@ int CliInfo::execute(const CliOptions &opts) {
     }
 
     bool has_sidecar = false;
+    bool sidecar_corrupt = false;
+    std::string sidecar_err;
     fs::path sidecar_p = opts.input_path;
     sidecar_p.replace_extension(".sldepth");
     std::string sidecar_u8 = wide_to_utf8(sidecar_p.wstring().c_str());
 
     SidecarDepthHeader sidecar_hdr = {};
     std::vector<float> sidecar_floats;
-    if (fs::exists(sidecar_p)) {
-        std::string err;
-        has_sidecar = depth_file::read_sidecar(sidecar_u8, sidecar_hdr, sidecar_floats, err);
+    std::error_code info_ec;
+    if (fs::exists(sidecar_p, info_ec)) {
+        has_sidecar = depth_file::read_sidecar(sidecar_u8, sidecar_hdr, sidecar_floats, sidecar_err);
+        if (!has_sidecar) sidecar_corrupt = true;
     }
 
     // compute min/max range if depth present
@@ -111,9 +114,12 @@ int CliInfo::execute(const CliOptions &opts) {
                       << "    \"max_depth\": " << d_max << "\n"
                       << "  }\n";
         } else if (has_sidecar) {
+            std::string game_tag(sidecar_hdr.game_name, strnlen(sidecar_hdr.game_name, sizeof(sidecar_hdr.game_name)));
+            const char *enc_name = (sidecar_hdr.encoding == 0) ? "R32F" : (sidecar_hdr.encoding == 1 ? "R16F" : "R16U");
             std::cout << "  \"depth\": {\n"
                       << "    \"source\": \"companion_sidecar\",\n"
                       << "    \"sidecar_path\": \"" << json_escape(sidecar_u8) << "\",\n"
+                      << "    \"encoding\": \"" << enc_name << "\",\n"
                       << "    \"width\": " << sidecar_hdr.width << ",\n"
                       << "    \"height\": " << sidecar_hdr.height << ",\n"
                       << "    \"far_plane\": " << sidecar_hdr.far_plane_used << ",\n"
@@ -122,10 +128,13 @@ int CliInfo::execute(const CliOptions &opts) {
                       << "    \"compressed_size_bytes\": " << sidecar_hdr.compressed_byte_size << ",\n"
                       << "    \"compression_ratio\": " << std::fixed << std::setprecision(2)
                       << (sidecar_hdr.compressed_byte_size > 0 ? (float)sidecar_hdr.raw_byte_size / sidecar_hdr.compressed_byte_size : 0.0f) << ",\n"
-                      << "    \"game_name\": \"" << json_escape(sidecar_hdr.game_name) << "\",\n"
+                      << "    \"game_name\": \"" << json_escape(game_tag) << "\",\n"
                       << "    \"min_depth\": " << d_min << ",\n"
                       << "    \"max_depth\": " << d_max << "\n"
                       << "  }\n";
+        } else if (sidecar_corrupt) {
+            std::cout << "  \"depth_error\": \"" << json_escape(sidecar_err) << "\",\n";
+            std::cout << "  \"depth\": null\n";
         } else {
             std::cout << "  \"depth\": null\n";
         }
@@ -149,15 +158,19 @@ int CliInfo::execute(const CliOptions &opts) {
                   << "  Depth Range:  [" << d_min << " .. " << d_max << "]\n"
                   << "  Flat Frame:   " << (!(embed_hdr.flags & kDepthFlagValid) ? "YES (uniform geometry)" : "NO (rich 3D geometry)") << "\n";
     } else if (has_sidecar) {
+        std::string game_tag(sidecar_hdr.game_name, strnlen(sidecar_hdr.game_name, sizeof(sidecar_hdr.game_name)));
+        const char *enc_name = (sidecar_hdr.encoding == 0) ? "32-bit Float R32F" : (sidecar_hdr.encoding == 1 ? "16-bit Float R16F" : "16-bit UNORM R16U");
         float ratio = sidecar_hdr.compressed_byte_size > 0 ? (float)sidecar_hdr.raw_byte_size / sidecar_hdr.compressed_byte_size : 0.0f;
         std::cout << "[COMPANION .sldepth SIDECAR]\n"
                   << "  Sidecar:      " << sidecar_u8 << "\n"
-                  << "  Depth Buffer: " << sidecar_hdr.width << " x " << sidecar_hdr.height << " (32-bit Float R32F Deflate)\n"
+                  << "  Depth Buffer: " << sidecar_hdr.width << " x " << sidecar_hdr.height << " (" << enc_name << " Deflate)\n"
                   << "  Raw Size:     " << (sidecar_hdr.raw_byte_size / (1024.0 * 1024.0)) << " MB\n"
                   << "  Compressed:   " << (sidecar_hdr.compressed_byte_size / (1024.0 * 1024.0)) << " MB (" << std::fixed << std::setprecision(1) << ratio << "x compression ratio)\n"
                   << "  Far Plane:    " << sidecar_hdr.far_plane_used << " units\n"
-                  << "  Game Tag:     " << sidecar_hdr.game_name << "\n"
+                  << "  Game Tag:     " << game_tag << "\n"
                   << "  Depth Range:  [" << d_min << " .. " << d_max << "]\n";
+    } else if (sidecar_corrupt) {
+        std::cout << "[CORRUPT SIDECAR] " << sidecar_u8 << " (" << sidecar_err << ")\n";
     } else {
         std::cout << "[NONE] (2D Image - No depth buffer detected)\n"
                   << "Tip: Use 'ShaderLab.exe depth --input \"" << path_u8 << "\"' to generate a depth buffer.\n";

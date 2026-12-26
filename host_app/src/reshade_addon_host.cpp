@@ -9,6 +9,7 @@
 #include <reshade.hpp>
 
 #include "reshade_addon_host.h"
+#include "host_log.h"
 #include "GUI/gui_manager.h"
 #include "str_utils.h"
 
@@ -18,6 +19,43 @@
 #include <fstream>
 #include <mutex>
 #include <unordered_map>
+
+namespace {
+
+HMODULE safe_load_library_seh(const wchar_t *path, DWORD *out_exc) {
+    __try {
+        return LoadLibraryW(path);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_exc) *out_exc = GetExceptionCode();
+        return nullptr;
+    }
+}
+
+void safe_call_effects_cb_seh(
+    void (*fn)(reshade::api::effect_runtime *, reshade::api::command_list *, reshade::api::resource_view, reshade::api::resource_view),
+    reshade::api::effect_runtime *rt,
+    DWORD *out_exc)
+{
+    __try {
+        fn(rt, nullptr, { 0 }, { 0 });
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_exc) *out_exc = GetExceptionCode();
+    }
+}
+
+void safe_call_runtime_cb_seh(
+    void (*fn)(reshade::api::effect_runtime *),
+    reshade::api::effect_runtime *rt,
+    DWORD *out_exc)
+{
+    __try {
+        fn(rt);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (out_exc) *out_exc = GetExceptionCode();
+    }
+}
+
+} // namespace
 
 namespace fs = std::filesystem;
 
@@ -674,20 +712,30 @@ bool ReShadeAddonHost::load_addon_from_path(const fs::path &path, std::string *o
     fs::path canon = fs::weakly_canonical(path, ec);
     const fs::path &use_path = ec ? path : canon;
 
-    for (const auto &existing : m_addons) {
-        if (existing.path == use_path) {
-            return true;
+    {
+        std::lock_guard<std::mutex> lock(g_addon_mutex);
+        for (const auto &existing : m_addons) {
+            if (existing.path == use_path) {
+                return true;
+            }
         }
     }
 
     // Avoid loading ShaderLab's own internal IPC addons automatically if they expect a game process
-    const std::string fname_low = to_lower_str(use_path.filename().string());
+    const std::string fname_low = to_lower_str(use_path.filename().u8string().empty() ? use_path.filename().string() : std::string(reinterpret_cast<const char *>(use_path.filename().u8string().data()), use_path.filename().u8string().size()));
     if (fname_low == "dxcompiler.dll" || fname_low == "dxil.dll" || fname_low == "onnxruntime.dll") {
         if (out_error) *out_error = "Skipped runtime dependency DLL";
         return false;
     }
 
-    HMODULE mod = LoadLibraryW(use_path.c_str());
+    DWORD load_exc = 0;
+    HMODULE mod = safe_load_library_seh(use_path.c_str(), &load_exc);
+    if (load_exc != 0) {
+        std::string err = "Addon crashed during LoadLibraryW (exception 0x" + std::to_string(load_exc) + ")";
+        host_log::error("AddonHost", err + ": " + str_utils::wide_to_utf8(use_path.wstring()));
+        if (out_error) *out_error = err;
+        return false;
+    }
     if (!mod) {
         if (out_error) {
             const DWORD gle = GetLastError();
@@ -695,6 +743,7 @@ bool ReShadeAddonHost::load_addon_from_path(const fs::path &path, std::string *o
             FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                            nullptr, gle, 0, msg_buf, sizeof(msg_buf), nullptr);
             *out_error = "LoadLibraryW failed (" + std::to_string(gle) + "): " + msg_buf;
+            host_log::error("AddonHost", *out_error);
         }
         return false;
     }
@@ -720,8 +769,11 @@ bool ReShadeAddonHost::load_addon_from_path(const fs::path &path, std::string *o
     if (desc_ptr && *desc_ptr) addon_desc = *desc_ptr;
 
     if (!registered) {
+        // Purge any callbacks, overlays, or addon entries registered before returning false to prevent UAF after FreeLibrary
+        api_unregister_addon(mod);
         FreeLibrary(mod);
-        if (out_error) *out_error = "Module did not register as a ReShade addon";
+        if (out_error) *out_error = "Module did not register as a ReShade addon (or unsupported API version < 10)";
+        host_log::warn("AddonHost", "Rejected addon: " + str_utils::wide_to_utf8(use_path.wstring()));
         return false;
     }
 
@@ -747,16 +799,14 @@ void ReShadeAddonHost::scan_and_load_addons(const fs::path &exe_dir) {
     if (exe_dir.empty()) return;
     std::error_code ec;
 
-    auto is_addon_ext = [](const fs::path &p, bool allow_dll) {
-        std::string ext = to_lower_str(p.extension().string());
-        if (ext == ".addon" || ext == ".addon64") return true;
-        if (allow_dll && ext == ".dll") return true;
-        return false;
+    auto is_addon_ext = [](const fs::path &p) {
+        std::string ext = to_lower_str(str_utils::wide_to_utf8(p.extension().wstring()));
+        return ext == ".addon" || ext == ".addon64";
     };
 
     if (fs::exists(exe_dir, ec) && fs::is_directory(exe_dir, ec)) {
         for (const auto &entry : fs::directory_iterator(exe_dir, fs::directory_options::skip_permission_denied, ec)) {
-            if (entry.is_regular_file(ec) && is_addon_ext(entry.path(), false)) {
+            if (entry.is_regular_file(ec) && is_addon_ext(entry.path())) {
                 load_addon_from_path(entry.path());
             }
         }
@@ -764,8 +814,8 @@ void ReShadeAddonHost::scan_and_load_addons(const fs::path &exe_dir) {
 
     const fs::path addons_dir = exe_dir / "addons";
     if (fs::exists(addons_dir, ec) && fs::is_directory(addons_dir, ec)) {
-        for (const auto &entry : fs::recursive_directory_iterator(addons_dir, fs::directory_options::skip_permission_denied, ec)) {
-            if (entry.is_regular_file(ec) && is_addon_ext(entry.path(), true)) {
+        for (const auto &entry : fs::directory_iterator(addons_dir, fs::directory_options::skip_permission_denied, ec)) {
+            if (entry.is_regular_file(ec) && is_addon_ext(entry.path())) {
                 load_addon_from_path(entry.path());
             }
         }
@@ -789,7 +839,10 @@ void ReShadeAddonHost::unload_all_addons() {
 }
 
 bool ReShadeAddonHost::api_register_addon(void *module, uint32_t api_version) {
-    if (!module || api_version == 0) return false;
+    if (!module || api_version < 10) {
+        host_log::warn("AddonHost", "Rejected addon registration with api_version=" + std::to_string(api_version));
+        return false;
+    }
     std::lock_guard<std::mutex> lock(g_addon_mutex);
     for (auto &a : m_addons) {
         if (a.module == module) {
@@ -807,6 +860,10 @@ bool ReShadeAddonHost::api_register_addon(void *module, uint32_t api_version) {
 
 void ReShadeAddonHost::api_unregister_addon(void *module) {
     std::lock_guard<std::mutex> lock(g_addon_mutex);
+    m_addons.erase(
+        std::remove_if(m_addons.begin(), m_addons.end(),
+            [module](const LoadedAddonInfo &a) { return a.module == module; }),
+        m_addons.end());
     m_overlays.erase(
         std::remove_if(m_overlays.begin(), m_overlays.end(),
             [module](const LoadedAddonOverlay &ov) { return ov.module == module; }),
@@ -847,7 +904,8 @@ void ReShadeAddonHost::api_register_overlay(void *module, const char *title, voi
     entry.addon_name = resolve_addon_name(module);
     entry.title = t;
     entry.callback = callback;
-    entry.id = "addon_ov_" + std::to_string(m_overlays.size()) + "_" + t;
+    static uint64_t s_overlay_seq = 1;
+    entry.id = "addon_ov_" + std::to_string(s_overlay_seq++) + "_" + t;
     entry.open = false;
     entry.dock_target = AddonDockTarget::Floating;
     m_overlays.push_back(std::move(entry));
@@ -865,11 +923,11 @@ void ReShadeAddonHost::api_unregister_overlay(void *, const char *title, void *c
         m_overlays.end());
 }
 
-void ReShadeAddonHost::api_log(void *, int, const char *message) {
+void ReShadeAddonHost::api_log(void *, int level, const char *message) {
     if (message) {
-        OutputDebugStringA("[ReShadeAddon] ");
-        OutputDebugStringA(message);
-        OutputDebugStringA("\n");
+        if (level <= 1) host_log::error("ReShadeAddon", message);
+        else if (level == 2) host_log::warn("ReShadeAddon", message);
+        else host_log::info("ReShadeAddon", message);
     }
 }
 
@@ -907,7 +965,11 @@ void ReShadeAddonHost::dispatch_begin_effects(ID3D11DeviceContext *, ID3D11Rende
     }
     for (const auto &s : slots) {
         auto fn = reinterpret_cast<void(*)(reshade::api::effect_runtime *, reshade::api::command_list *, reshade::api::resource_view, reshade::api::resource_view)>(s.callback);
-        if (fn) fn(&g_runtime, nullptr, { 0 }, { 0 });
+        if (fn) {
+            DWORD exc = 0;
+            safe_call_effects_cb_seh(fn, &g_runtime, &exc);
+            if (exc != 0) host_log::error("AddonHost", "Addon threw SEH exception in begin_effects: " + std::to_string(exc));
+        }
     }
 }
 
@@ -920,7 +982,11 @@ void ReShadeAddonHost::dispatch_finish_effects(ID3D11DeviceContext *, ID3D11Rend
     }
     for (const auto &s : slots) {
         auto fn = reinterpret_cast<void(*)(reshade::api::effect_runtime *, reshade::api::command_list *, reshade::api::resource_view, reshade::api::resource_view)>(s.callback);
-        if (fn) fn(&g_runtime, nullptr, { 0 }, { 0 });
+        if (fn) {
+            DWORD exc = 0;
+            safe_call_effects_cb_seh(fn, &g_runtime, &exc);
+            if (exc != 0) host_log::error("AddonHost", "Addon threw SEH exception in finish_effects: " + std::to_string(exc));
+        }
     }
 }
 
@@ -933,7 +999,11 @@ void ReShadeAddonHost::dispatch_reloaded_effects() {
     }
     for (const auto &s : slots) {
         auto fn = reinterpret_cast<void(*)(reshade::api::effect_runtime *)>(s.callback);
-        if (fn) fn(&g_runtime);
+        if (fn) {
+            DWORD exc = 0;
+            safe_call_runtime_cb_seh(fn, &g_runtime, &exc);
+            if (exc != 0) host_log::error("AddonHost", "Addon threw SEH exception in reloaded_effects: " + std::to_string(exc));
+        }
     }
 }
 
@@ -946,7 +1016,11 @@ void ReShadeAddonHost::dispatch_overlay_events() {
     }
     for (const auto &s : slots) {
         auto fn = reinterpret_cast<void(*)(reshade::api::effect_runtime *)>(s.callback);
-        if (fn) fn(&g_runtime);
+        if (fn) {
+            DWORD exc = 0;
+            safe_call_runtime_cb_seh(fn, &g_runtime, &exc);
+            if (exc != 0) host_log::error("AddonHost", "Addon threw SEH exception in overlay event: " + std::to_string(exc));
+        }
     }
 }
 
@@ -971,7 +1045,11 @@ void ReShadeAddonHost::render_floating_addon_windows() {
             ImGui::Separator();
 
             auto fn = reinterpret_cast<void(*)(reshade::api::effect_runtime *)>(ov.callback);
-            if (fn) fn(&g_runtime);
+            if (fn) {
+                DWORD exc = 0;
+                safe_call_runtime_cb_seh(fn, &g_runtime, &exc);
+                if (exc != 0) ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "Addon crashed (SEH 0x%08lX)", exc);
+            }
         }
         ImGui::End();
     }
@@ -1000,7 +1078,11 @@ void ReShadeAddonHost::render_docked_addons(AddonDockTarget target) {
             }
             ImGui::Separator();
             auto fn = reinterpret_cast<void(*)(reshade::api::effect_runtime *)>(ov.callback);
-            if (fn) fn(&g_runtime);
+            if (fn) {
+                DWORD exc = 0;
+                safe_call_runtime_cb_seh(fn, &g_runtime, &exc);
+                if (exc != 0) ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "Addon crashed (SEH 0x%08lX)", exc);
+            }
             ImGui::Spacing();
         }
         ImGui::PopID();

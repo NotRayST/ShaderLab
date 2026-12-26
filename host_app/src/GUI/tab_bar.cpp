@@ -102,7 +102,7 @@ void render_tab_bar(GuiManager &gui, float x_offset, float top_offset, float wid
 
         if (ImGui::TabItemButton("+", ImGuiTabItemFlags_Trailing)) {
             std::wstring path;
-            if (open_file_dialog(gui.m_hwnd, L"Image Files (*.png;*.jpg;*.jpeg;*.bmp;*.tga)\0*.png;*.jpg;*.jpeg;*.bmp;*.tga\0All Files (*.*)\0*.*\0", path)) {
+            if (open_file_dialog(gui.m_hwnd, L"Images & Projects (*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.webp;*.shaderlab;*.slab)\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.webp;*.shaderlab;*.slab\0All Files (*.*)\0*.*\0", path)) {
                 gui.m_req_open_image = true;
                 gui.m_open_image_path = path;
             }

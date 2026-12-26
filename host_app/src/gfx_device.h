@@ -37,7 +37,14 @@ public:
     HRESULT present(UINT sync_interval = 1, UINT flags = 0);
 
     bool get_and_clear_dropped_file(std::wstring &out_path, int &out_x, int &out_y);
+    bool get_and_clear_dropped_files(std::vector<std::wstring> &out_paths, int &out_x, int &out_y);
     void set_dropped_file(const std::wstring &path, int x, int y);
+    void set_dropped_files(const std::vector<std::wstring> &paths, int x, int y);
+
+    bool is_warp() const { return m_is_warp; }
+    bool is_device_lost() const { return m_device_lost; }
+    HRESULT get_device_removed_reason() const { return m_device_removed_reason; }
+    void clear_device_lost_alert() { m_device_lost = false; }
 
     using InputHook = bool(*)(void *user_data, UINT msg, WPARAM wParam, LPARAM lParam);
     void add_input_hook(InputHook hook, void *user_data);
@@ -92,8 +99,12 @@ private:
 
     std::mutex m_dropped_mutex;
     std::wstring m_dropped_file;
+    std::vector<std::wstring> m_dropped_files;
     int m_dropped_x = 0;
     int m_dropped_y = 0;
+    bool m_is_warp = false;
+    bool m_device_lost = false;
+    HRESULT m_device_removed_reason = S_OK;
 
     struct HookEntry {
         InputHook hook;

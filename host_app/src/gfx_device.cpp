@@ -1,6 +1,23 @@
 #include "gfx_device.h"
+#include "host_log.h"
 #include <shellapi.h>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
+
+static std::wstring get_window_placement_ini_path() {
+    auto dir = host_log::get_config_dir();
+    if (!dir.empty()) {
+        return (dir / L"window_state.ini").wstring();
+    }
+    return L".\\ShaderLab_window.ini";
+}
+
+static std::string hr_hex(HRESULT hr) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::uppercase << static_cast<uint32_t>(hr);
+    return oss.str();
+}
 
 static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto *self = reinterpret_cast<GfxDevice *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
@@ -60,15 +77,35 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_DROPFILES: {
         HDROP hDrop = reinterpret_cast<HDROP>(wParam);
-        wchar_t filePath[MAX_PATH] = {};
         POINT pt = {};
         DragQueryPoint(hDrop, &pt);
-        if (DragQueryFileW(hDrop, 0, filePath, MAX_PATH) > 0) {
-            if (self) {
-                self->set_dropped_file(filePath, pt.x, pt.y);
+        UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+        std::vector<std::wstring> paths;
+        paths.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+            if (len == 0) continue;
+            std::wstring buf(len + 1, L'\0');
+            if (DragQueryFileW(hDrop, i, buf.data(), len + 1) > 0) {
+                buf.resize(len);
+                paths.push_back(std::move(buf));
             }
         }
+        if (self && !paths.empty()) {
+            self->set_dropped_files(paths, pt.x, pt.y);
+        }
         DragFinish(hDrop);
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        if (wParam != 0 && lParam != 0) {
+            const RECT *suggested = reinterpret_cast<const RECT *>(lParam);
+            SetWindowPos(hWnd, nullptr,
+                         suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         return 0;
     }
     case WM_PAINT: {
@@ -94,7 +131,8 @@ void GfxDevice::save_window_placement() {
         swprintf_s(b, L"%ld,%ld,%ld,%ld,%d", wp.rcNormalPosition.left, wp.rcNormalPosition.top,
                    wp.rcNormalPosition.right - wp.rcNormalPosition.left, wp.rcNormalPosition.bottom - wp.rcNormalPosition.top,
                    wp.showCmd == SW_SHOWMAXIMIZED ? 1 : 0);
-        WritePrivateProfileStringW(L"ShaderLab", L"WindowPlacement", b, L".\\ReShade.ini");
+        auto ini = get_window_placement_ini_path();
+        WritePrivateProfileStringW(L"ShaderLab", L"WindowPlacement", b, ini.c_str());
     }
 }
 
@@ -115,8 +153,9 @@ bool GfxDevice::initialize(const wchar_t *title, uint32_t win_width, uint32_t wi
     }
 
     if (visible) {
+        auto ini = get_window_placement_ini_path();
         wchar_t wp_buf[64] = {};
-        GetPrivateProfileStringW(L"ShaderLab", L"WindowPlacement", L"", wp_buf, _countof(wp_buf), L".\\ReShade.ini");
+        GetPrivateProfileStringW(L"ShaderLab", L"WindowPlacement", L"", wp_buf, _countof(wp_buf), ini.c_str());
         int x = 0, y = 0, w = 0, h = 0, max = 0;
         bool is_max = (swscanf_s(wp_buf, L"%d,%d,%d,%d,%d", &x, &y, &w, &h, &max) == 5 && max);
         ShowWindow(m_hwnd, is_max ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
@@ -161,6 +200,15 @@ void GfxDevice::shutdown() {
 #include "../resource.h"
 
 bool GfxDevice::create_window(const wchar_t *title, uint32_t width, uint32_t height) {
+    // Enable Per-Monitor V2 DPI awareness when available
+    using SetDpiCtxFn = BOOL(WINAPI *)(DPI_AWARENESS_CONTEXT);
+    if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+        auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"));
+        if (fn) {
+            fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+
     HINSTANCE hInstance = GetModuleHandleW(nullptr);
     HICON hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
 
@@ -187,8 +235,9 @@ bool GfxDevice::create_window(const wchar_t *title, uint32_t width, uint32_t hei
     RECT rc = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
 
+    auto ini = get_window_placement_ini_path();
     wchar_t wp_buf[64] = {};
-    GetPrivateProfileStringW(L"ShaderLab", L"WindowPlacement", L"", wp_buf, _countof(wp_buf), L".\\ReShade.ini");
+    GetPrivateProfileStringW(L"ShaderLab", L"WindowPlacement", L"", wp_buf, _countof(wp_buf), ini.c_str());
     int sx = 0, sy = 0, sw = 0, sh = 0, smax = 0;
     if (swscanf_s(wp_buf, L"%d,%d,%d,%d,%d", &sx, &sy, &sw, &sh, &smax) >= 4 && sw > 100 && sh > 100 && MonitorFromPoint({ sx, sy }, MONITOR_DEFAULTTONULL)) {
         posX = sx; posY = sy;
@@ -260,6 +309,7 @@ bool GfxDevice::create_device_and_swap_chain(uint32_t width, uint32_t height) {
             &m_context
         );
         if (FAILED(hr)) {
+            host_log::warn("GfxDevice", "Hardware D3D11 device creation failed (" + hr_hex(hr) + "), falling back to WARP software renderer");
             hr = D3D11CreateDevice(
                 nullptr,
                 D3D_DRIVER_TYPE_WARP,
@@ -273,8 +323,10 @@ bool GfxDevice::create_device_and_swap_chain(uint32_t width, uint32_t height) {
                 &m_context
             );
             if (FAILED(hr)) {
+                host_log::error("GfxDevice", "WARP D3D11 device creation failed (" + hr_hex(hr) + ")");
                 return false;
             }
+            m_is_warp = true;
         }
     }
 
@@ -627,12 +679,28 @@ void GfxDevice::clear_before_canvas(const float color[4]) {
 
 HRESULT GfxDevice::present(UINT sync_interval, UINT flags) {
     if (!m_swap_chain) return E_POINTER;
-    return m_swap_chain->Present(sync_interval, flags);
+    HRESULT hr = m_swap_chain->Present(sync_interval, flags);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        HRESULT reason = m_device ? m_device->GetDeviceRemovedReason() : hr;
+        m_device_removed_reason = reason;
+        m_device_lost = true;
+        host_log::error("GfxDevice", "DXGI device lost on Present (" + hr_hex(hr) + "), removed reason=" + hr_hex(reason));
+    }
+    return hr;
 }
 
 void GfxDevice::set_dropped_file(const std::wstring &path, int x, int y) {
     std::lock_guard<std::mutex> lock(m_dropped_mutex);
     m_dropped_file = path;
+    m_dropped_files = { path };
+    m_dropped_x = x;
+    m_dropped_y = y;
+}
+
+void GfxDevice::set_dropped_files(const std::vector<std::wstring> &paths, int x, int y) {
+    std::lock_guard<std::mutex> lock(m_dropped_mutex);
+    m_dropped_files = paths;
+    m_dropped_file = paths.empty() ? std::wstring() : paths.front();
     m_dropped_x = x;
     m_dropped_y = y;
 }
@@ -644,6 +712,20 @@ bool GfxDevice::get_and_clear_dropped_file(std::wstring &out_path, int &out_x, i
         out_x = m_dropped_x;
         out_y = m_dropped_y;
         m_dropped_file.clear();
+        m_dropped_files.clear();
+        return true;
+    }
+    return false;
+}
+
+bool GfxDevice::get_and_clear_dropped_files(std::vector<std::wstring> &out_paths, int &out_x, int &out_y) {
+    std::lock_guard<std::mutex> lock(m_dropped_mutex);
+    if (!m_dropped_files.empty()) {
+        out_paths = std::move(m_dropped_files);
+        m_dropped_files.clear();
+        m_dropped_file.clear();
+        out_x = m_dropped_x;
+        out_y = m_dropped_y;
         return true;
     }
     return false;

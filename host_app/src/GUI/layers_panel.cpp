@@ -19,7 +19,10 @@ std::string truncate_layer_name(const std::string &text, float max_width) {
     float ell_w = ImGui::CalcTextSize(ellipsis).x;
     std::string out = text;
     while (!out.empty() && ImGui::CalcTextSize(out.c_str()).x + ell_w > max_width) {
-        out.pop_back();
+        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) {
+            out.pop_back();
+        }
+        if (!out.empty()) out.pop_back();
     }
     return out + ellipsis;
 }
@@ -123,6 +126,11 @@ bool render_layers_panel(
         ImGui::PopStyleVar();
         gui.register_dom_last_item("layers_panel", "Layers", "panel");
         return false;
+    }
+    {
+        ImVec2 wp = ImGui::GetWindowPos();
+        ImVec2 ws = ImGui::GetWindowSize();
+        gui.set_layers_panel_rect(wp, ImVec2(wp.x + ws.x, wp.y + ws.y));
     }
 
     DocumentLayer *active = stack.active_layer();
