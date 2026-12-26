@@ -119,12 +119,6 @@ bool GuiManager::initialize(HWND hwnd, ID3D11Device *device, ID3D11DeviceContext
         return false;
     }
 
-    add_sample_effects(m_effects);
-    // Feature #3: No shader toggled on by default at launch
-    for (auto &fx : m_effects) {
-        fx.enabled = false;
-    }
-
     m_initialized = true;
     return true;
 }
@@ -983,12 +977,6 @@ bool GuiManager::input_hook(void *user_data, UINT msg, WPARAM wParam, LPARAM lPa
                 return true;
             } else if (wParam == VK_F5) {
                 self->m_req_reload_shaders = true;
-                self->m_effects.clear();
-                add_sample_effects(self->m_effects);
-                for (auto &fx : self->m_effects) {
-                    fx.enabled = false;
-                }
-                self->m_selected_effect_idx = 0;
                 return true;
             } else if (wParam == VK_OEM_4) {
                 self->m_erase_radius = (std::max)(2.0f, self->m_erase_radius - 4.0f);

@@ -66,6 +66,18 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
     auto &fx_list = gui.m_edit_layer_effects ? gui.m_layer_effects : gui.m_effects;
     int &sel_idx = gui.m_edit_layer_effects ? gui.m_selected_layer_effect_idx : gui.m_selected_effect_idx;
 
+    if (fx_list.empty()) {
+        ImGui::PushTextWrapPos(0.0f);
+        if (gui.m_shader_scan_active) {
+            ImGui::TextDisabled("Scanning for shaders...");
+        } else {
+            ImGui::TextDisabled(gui.m_edit_layer_effects
+                ? "No shaders on this layer. Click + Add Shader below."
+                : "No shaders loaded. Click + Add Shader below or use Shaders menu.");
+        }
+        ImGui::PopTextWrapPos();
+    }
+
     for (size_t i = 0; i < fx_list.size(); ++i) {
         auto &fx = fx_list[i];
 
@@ -150,7 +162,10 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
         std::string display_name = fx.name;
         if (ImGui::CalcTextSize(display_name.c_str()).x > max_name_w) {
             while (!display_name.empty() && ImGui::CalcTextSize((display_name + "...").c_str()).x > max_name_w) {
-                display_name.pop_back();
+                while (!display_name.empty() && (static_cast<unsigned char>(display_name.back()) & 0xC0) == 0x80) {
+                    display_name.pop_back();
+                }
+                if (!display_name.empty()) display_name.pop_back();
             }
             display_name += "...";
         }
@@ -169,10 +184,16 @@ void render_left_panel(GuiManager &gui, float left_offset, float top_offset, flo
             draw->AddText(ImVec2(badge_x + 5.0f, text_y), badge_col, badge.c_str());
         }
 
-        if (is_hovered) {
-            ImGui::SetTooltip("%s\nSource: %s\nEngine: %s\nStatus: %s",
-                              fx.name.c_str(), fx.file_path.c_str(), fx.engine_type.c_str(),
-                              fx.enabled ? "Active" : "Disabled");
+        if (is_hovered && ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
+            if (!fx.compile_error.empty()) {
+                ImGui::SetTooltip("%s\nSource: %s\nEngine: %s\nStatus: Compile Error\n%s",
+                                  fx.name.c_str(), fx.file_path.c_str(), fx.engine_type.c_str(),
+                                  fx.compile_error.c_str());
+            } else {
+                ImGui::SetTooltip("%s\nSource: %s\nEngine: %s\nStatus: %s",
+                                  fx.name.c_str(), fx.file_path.c_str(), fx.engine_type.c_str(),
+                                  fx.enabled ? "Active" : "Disabled");
+            }
         }
 
         ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + row_h + 2.0f));

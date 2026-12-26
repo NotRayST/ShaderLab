@@ -1189,8 +1189,8 @@ ID3D11ShaderResourceView *EffectPipeline::process(
             std::filesystem::path fpath(eff.file_path);
             if (std::filesystem::exists(fpath, ec)) {
                 enqueue_compile_internal(rkey, fpath, width, height, true);
+                continue;
             }
-            continue;
         }
 
         if (rt_it != m_runtimes.end() && rt_it->second && rt_it->second->valid) {

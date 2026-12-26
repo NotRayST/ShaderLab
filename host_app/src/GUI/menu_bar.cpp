@@ -201,11 +201,7 @@ void render_menu_bar(GuiManager &gui) {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Reload All Shaders", "F5")) {
-                gui.notify_before_edit("Reload All Shaders");
                 gui.m_req_reload_shaders = true;
-                gui.m_effects.clear();
-                add_sample_effects(gui.m_effects);
-                gui.m_selected_effect_idx = 0;
             }
             ImGui::EndMenu();
         }
