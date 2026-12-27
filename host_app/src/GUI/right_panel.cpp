@@ -243,14 +243,21 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
     }
 
     // Header bar with clean Shader | Tool mode tabs
+    const ImGuiStyle &hdr_style = ImGui::GetStyle();
+    const float insp_w = ImGui::CalcTextSize("INSPECTOR").x;
+    const float shader_tab_w = (std::max)(52.0f, ImGui::CalcTextSize("Shader").x + hdr_style.FramePadding.x * 2.0f);
+    const float tool_tab_w = (std::max)(52.0f, ImGui::CalcTextSize(tool_tab_label).x + hdr_style.FramePadding.x * 2.0f);
+    const float tabs_total_w = shader_tab_w + tool_tab_w + hdr_style.ItemSpacing.x;
+    const float hdr_avail_w = ImGui::GetContentRegionAvail().x;
+
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("INSPECTOR");
 
-    const float shader_tab_w = 58.0f;
-    const float tool_tab_w = (std::max)(54.0f, ImGui::CalcTextSize(tool_tab_label).x + 16.0f);
-    const float tabs_total_w = shader_tab_w + tool_tab_w + 4.0f;
-    const float tabs_start_x = (std::max)(ImGui::GetCursorPosX() + 72.0f, ImGui::GetWindowContentRegionMax().x - tabs_total_w);
-    ImGui::SameLine(tabs_start_x);
+    if (hdr_avail_w >= insp_w + tabs_total_w + 8.0f) {
+        const float min_tabs_x = ImGui::GetCursorPosX() + insp_w + 6.0f;
+        const float right_tabs_x = ImGui::GetWindowContentRegionMax().x - tabs_total_w;
+        ImGui::SameLine((std::max)(min_tabs_x, right_tabs_x));
+    }
 
     auto draw_mode_tab = [&](const char *lbl, const char *dom_id, bool active, auto on_click) {
         if (active) {
@@ -466,12 +473,52 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
                             }
                         }
 
+                        const char *lbl = u.label.empty() ? u.name.c_str() : u.label.c_str();
+                        if (u.type == ShaderLabUniform::Type::Bool) {
+                            close_table();
+                            ImGui::PushID(static_cast<int>(u_idx));
+                            const float rst_w = 18.0f;
+                            const float cb_max_w = (std::max)(60.0f, ImGui::GetContentRegionAvail().x - rst_w - ImGui::GetStyle().ItemSpacing.x);
+                            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + cb_max_w);
+                            bool prev = u.bool_val;
+                            if (ImGui::Checkbox(lbl, &u.bool_val)) {
+                                bool nxt = u.bool_val;
+                                u.bool_val = prev;
+                                gui.notify_before_edit("Adjust " + (u.label.empty() ? u.name : u.label),
+                                                       "param_" + std::to_string(sel_idx) + "_" + u.name);
+                                u.bool_val = nxt;
+                                if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
+                                gui.mark_active_document_dirty();
+                            }
+                            ImGui::PopTextWrapPos();
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                                if (!u.tooltip.empty()) {
+                                    ImGui::SetTooltip("%s\n\n%s", lbl, u.tooltip.c_str());
+                                } else {
+                                    ImGui::SetTooltip("%s (%s)", lbl, u.name.c_str());
+                                }
+                            }
+                            ImGui::SameLine((std::max)(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - rst_w));
+                            const bool is_def = u.is_default();
+                            const float fh = ImGui::GetFrameHeight();
+                            if (ImGui::InvisibleButton("##rst_param", ImVec2(rst_w, fh)) && !is_def) {
+                                gui.notify_before_edit("Reset " + (u.label.empty() ? u.name : u.label));
+                                u.reset_to_default();
+                                if (gui.m_edit_layer_effects) gui.m_layer_effects_dirty = true;
+                                gui.mark_active_document_dirty();
+                            }
+                            bool rst_hov = ImGui::IsItemHovered();
+                            draw_reset_vector_icon(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), !is_def, rst_hov);
+                            if (rst_hov && !is_def) ImGui::SetTooltip("Reset to default");
+                            ImGui::PopID();
+                            continue;
+                        }
+
                         if (ensure_table()) {
                             ImGui::TableNextRow();
                             ImGui::PushID(static_cast<int>(u_idx));
                             ImGui::TableSetColumnIndex(0);
                             ImGui::AlignTextToFramePadding();
-                            const char *lbl = u.label.empty() ? u.name.c_str() : u.label.c_str();
                             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
                             ImGui::TextUnformatted(lbl);
                             ImGui::PopTextWrapPos();
@@ -977,7 +1024,7 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             gui.register_dom_last_item("crop_combo_preset", CropToolState::get_preset_name(gui.m_crop_state.preset), "combo", false, true);
 
             const auto prect = gui.m_crop_state.get_pixel_rect(gui.m_last_img_w, gui.m_last_img_h);
-            ImGui::Text("Size: %d x %d px", prect.w, prect.h);
+            ImGui::TextWrapped("Size: %d x %d px", prect.w, prect.h);
             ImGui::Spacing();
 
             float half_w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
@@ -1019,7 +1066,9 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
 
             if (gui.m_active_layer_view.lock_pixels || gui.m_active_layer_view.lock_alpha) {
                 ImGui::Spacing();
+                ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextColored(ImVec4(0.95f, 0.45f, 0.45f, 1.0f), "Layer Alpha/Pixels Locked");
+                ImGui::PopTextWrapPos();
             }
         } else if (gui.m_active_tool == ActiveTool::Split) {
             ImGui::TextUnformatted("Divider Position");
@@ -1033,7 +1082,9 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
             }
             gui.register_dom_last_item("split_btn_center", "Center Divider", "button", false, true);
             ImGui::Spacing();
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("Drag the vertical amber bar on the canvas.");
+            ImGui::PopTextWrapPos();
         }
 
         if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelTop)) {
@@ -1171,7 +1222,9 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
     if (gui.render_layers_panel_fn) {
         gui.render_layers_panel_fn();
     } else {
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("Layers panel unavailable.");
+        ImGui::PopTextWrapPos();
     }
     if (shaderlab::ReShadeAddonHost::get().has_docked_addons(shaderlab::AddonDockTarget::RightPanelBottom)) {
         ImGui::Separator();

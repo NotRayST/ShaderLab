@@ -27,6 +27,28 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
+float query_window_dpi_scale(HWND hwnd) {
+    UINT dpi = 96;
+    if (hwnd) {
+        using GetDpiForWindowFn = UINT(WINAPI *)(HWND);
+        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+            auto fn = reinterpret_cast<GetDpiForWindowFn>(GetProcAddress(u32, "GetDpiForWindow"));
+            if (fn) {
+                const UINT d = fn(hwnd);
+                if (d >= 48) dpi = d;
+            }
+        }
+        if (dpi == 96) {
+            if (HDC hdc = GetDC(hwnd)) {
+                const int lx = GetDeviceCaps(hdc, LOGPIXELSX);
+                if (lx >= 48) dpi = static_cast<UINT>(lx);
+                ReleaseDC(hwnd, hdc);
+            }
+        }
+    }
+    return std::clamp(static_cast<float>(dpi) / 96.0f, 1.0f, 4.0f);
+}
+
 const char *active_tool_to_string(ActiveTool tool) noexcept {
     switch (tool) {
     case ActiveTool::Move:        return "Move";
@@ -103,6 +125,14 @@ bool GuiManager::initialize(HWND hwnd, ID3D11Device *device, ID3D11DeviceContext
     io.IniFilename = nullptr; // Stateless / clean startup
 
     apply_photoshop_gray_theme();
+
+    m_dpi_scale = query_window_dpi_scale(hwnd);
+    io.FontGlobalScale = m_dpi_scale;
+    if (std::abs(m_dpi_scale - 1.0f) > 0.01f) {
+        ImGui::GetStyle().ScaleAllSizes(m_dpi_scale);
+        m_left_panel_width *= m_dpi_scale;
+        m_right_panel_width *= m_dpi_scale;
+    }
 
     // Load default font plus Arabic glyph fallback from Windows system fonts
     io.Fonts->AddFontDefault();
@@ -274,6 +304,7 @@ void GuiManager::notify_end_edit_gesture() {
 }
 
 void GuiManager::request_undo() {
+    m_synced_layer_fx_id = 0;
     if (on_undo) {
         on_undo();
     } else if (m_active_tool == ActiveTool::AiInpaint || EraseTool::get().can_undo_stroke()) {
@@ -282,6 +313,7 @@ void GuiManager::request_undo() {
 }
 
 void GuiManager::request_redo() {
+    m_synced_layer_fx_id = 0;
     if (on_redo) {
         on_redo();
     } else if (m_active_tool == ActiveTool::AiInpaint || EraseTool::get().can_redo_stroke()) {
@@ -1682,18 +1714,18 @@ bool GuiManager::want_capture_keyboard() const {
 
 float GuiManager::get_left_panel_width(uint32_t screen_w) const {
     if (m_hide_panels) return 0.0f;
-    const float max_side_budget = (std::max)(0.0f, static_cast<float>(screen_w) - get_toolbar_width() - 320.0f);
+    const float max_side_budget = (std::max)(0.0f, static_cast<float>(screen_w) - get_toolbar_width() - 320.0f * m_dpi_scale);
     const float share = max_side_budget * (m_left_panel_width / (std::max)(1.0f, m_left_panel_width + m_right_panel_width));
     const float cap = (std::min)(static_cast<float>(screen_w) * 0.45f, share);
-    return (std::min)(m_left_panel_width, (std::max)(160.0f, cap));
+    return (std::min)(m_left_panel_width, (std::max)(160.0f * m_dpi_scale, cap));
 }
 
 float GuiManager::get_right_panel_width(uint32_t screen_w) const {
     if (m_hide_panels) return 0.0f;
-    const float max_side_budget = (std::max)(0.0f, static_cast<float>(screen_w) - get_toolbar_width() - 320.0f);
+    const float max_side_budget = (std::max)(0.0f, static_cast<float>(screen_w) - get_toolbar_width() - 320.0f * m_dpi_scale);
     const float share = max_side_budget * (m_right_panel_width / (std::max)(1.0f, m_left_panel_width + m_right_panel_width));
     const float cap = (std::min)(static_cast<float>(screen_w) * 0.45f, share);
-    return (std::min)(m_right_panel_width, (std::max)(180.0f, cap));
+    return (std::min)(m_right_panel_width, (std::max)(180.0f * m_dpi_scale, cap));
 }
 
 float GuiManager::get_menu_bar_height() const {
@@ -1702,6 +1734,16 @@ float GuiManager::get_menu_bar_height() const {
 
 void GuiManager::begin_frame() {
     if (!m_initialized) return;
+
+    const float cur_dpi_scale = query_window_dpi_scale(m_hwnd);
+    if (std::abs(cur_dpi_scale - m_dpi_scale) > 0.01f) {
+        const float rel = cur_dpi_scale / m_dpi_scale;
+        ImGui::GetStyle().ScaleAllSizes(rel);
+        ImGui::GetIO().FontGlobalScale = cur_dpi_scale;
+        m_left_panel_width *= rel;
+        m_right_panel_width *= rel;
+        m_dpi_scale = cur_dpi_scale;
+    }
 
     m_dom.clear();
 
@@ -1914,32 +1956,34 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         ImGui::OpenPopup("Autosave Recovery");
         m_show_autosave_modal = false;
     }
-    ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(440.0f * m_dpi_scale, 0.0f), ImGuiCond_FirstUseEver);
     bool autosave_open = true;
     if (ImGui::BeginPopupModal("Autosave Recovery", &autosave_open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::PushTextWrapPos(410.0f);
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextWrapped("ShaderLab found %zu unsaved recovery snapshot(s) from a previous session:", m_autosave_entries.size());
-        ImGui::PopTextWrapPos();
         ImGui::Spacing();
-        if (ImGui::BeginChild("##autosave_list", ImVec2(410.0f, 110.0f), true)) {
+        if (ImGui::BeginChild("##autosave_list", ImVec2(-1.0f, 110.0f * m_dpi_scale), true)) {
             for (const auto &entry : m_autosave_entries) {
                 double kb = static_cast<double>(entry.size_bytes) / 1024.0;
-                ImGui::Text("%s (%.1f KB)", entry.label.c_str(), kb);
+                ImGui::TextWrapped("%s (%.1f KB)", entry.label.c_str(), kb);
             }
         }
         ImGui::EndChild();
+        ImGui::PopTextWrapPos();
         ImGui::Spacing();
-        if (ImGui::Button("Recover All", ImVec2(128.0f, 26.0f))) {
+        const float btn_w = (std::max)(80.0f * m_dpi_scale, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f);
+        const float btn_h = 26.0f * m_dpi_scale;
+        if (ImGui::Button("Recover All", ImVec2(btn_w, btn_h))) {
             m_req_autosave_recover = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Discard All", ImVec2(128.0f, 26.0f))) {
+        if (ImGui::Button("Discard All", ImVec2(btn_w, btn_h))) {
             m_req_autosave_discard = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Later", ImVec2(128.0f, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        if (ImGui::Button("Later", ImVec2(btn_w, btn_h)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -2591,6 +2635,16 @@ bool GuiManager::click_dom_element(const std::string &id_or_label) {
                 }
             }
         } catch (...) {}
+    }
+
+    if (id_or_label == "layers_btn_new" || id_or_label == "layers_btn_import" ||
+        id_or_label == "layers_btn_dup" || id_or_label == "layers_btn_merge" ||
+        id_or_label == "layers_btn_del" || id_or_label == "layers_btn_up" ||
+        id_or_label == "layers_btn_down") {
+        const UiDomNode *n = m_dom.find(id_or_label);
+        if (!n || !n->enabled) return false;
+        m_req_layer_dom_action = id_or_label;
+        return true;
     }
 
     const UiDomNode *n = m_dom.find(id_or_label);

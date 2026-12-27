@@ -476,6 +476,12 @@ bool load_custom_ui_texture(
     std::vector<uint8_t> bytes(static_cast<size_t>(sz));
     if (!in.read(reinterpret_cast<char *>(bytes.data()), sz)) return false;
 
+    int info_w = 0, info_h = 0, info_comp = 0;
+    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &info_w, &info_h, &info_comp) ||
+        info_w <= 0 || info_h <= 0 || info_w > 16384 || info_h > 16384) {
+        return false;
+    }
+
     int w = 0, h = 0, comp = 0;
     unsigned char *rgba = stbi_load_from_memory(
         bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4

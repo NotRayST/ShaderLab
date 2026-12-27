@@ -113,7 +113,7 @@ void render_menu_bar(GuiManager &gui) {
             std::string redo_text = gui.can_redo()
                 ? (gui.get_redo_label().empty() ? "Redo" : ("Redo " + gui.get_redo_label()))
                 : "Redo";
-            if (ImGui::MenuItem(redo_text.c_str(), "Ctrl+Y", false, gui.can_redo())) {
+            if (ImGui::MenuItem(redo_text.c_str(), "Ctrl+Y / Ctrl+Shift+Z", false, gui.can_redo())) {
                 gui.request_redo();
             }
             gui.register_dom_last_item("menu_edit_redo", redo_text, "menu_item", false, gui.can_redo());
