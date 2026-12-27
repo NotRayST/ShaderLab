@@ -25,9 +25,6 @@ public:
     );
 
     float get_last_delta() const { return m_last_delta; }
-    float get_last_filtered_delta() const { return m_last_lag; }
-    float get_last_max_tile_delta() const { return m_last_delta; }
-    bool is_converged() const { return m_consecutive_converged >= 8; }
 
 private:
     static constexpr uint32_t kGridW = 160;

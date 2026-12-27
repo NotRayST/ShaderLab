@@ -144,54 +144,6 @@ void ViewportController::get_rotated_aabb(uint32_t in_w, uint32_t in_h, float an
     out_h = static_cast<uint32_t>(std::clamp(h_prime, 1.0f, 16384.0f));
 }
 
-void ViewportController::get_screen_image_geometry(
-    uint32_t render_w, uint32_t render_h,
-    uint32_t img_w, uint32_t img_h,
-    float &out_cx, float &out_cy,
-    float &out_screen_w, float &out_screen_h
-) const {
-    out_cx = static_cast<float>(render_w) * 0.5f;
-    out_cy = static_cast<float>(render_h) * 0.5f;
-
-    if (img_w == 0 || img_h == 0 || render_w == 0 || render_h == 0) {
-        out_screen_w = static_cast<float>(render_w);
-        out_screen_h = static_cast<float>(render_h);
-        return;
-    }
-
-    float screen_aspect = static_cast<float>(render_w) / static_cast<float>(render_h);
-    float img_aspect = static_cast<float>(img_w) / static_cast<float>(img_h);
-
-    if (img_aspect > screen_aspect) {
-        out_screen_w = static_cast<float>(render_w) * m_transform.zoom;
-        out_screen_h = (static_cast<float>(render_w) / img_aspect) * m_transform.zoom;
-    } else {
-        out_screen_w = (static_cast<float>(render_h) * img_aspect) * m_transform.zoom;
-        out_screen_h = static_cast<float>(render_h) * m_transform.zoom;
-    }
-}
-
-bool ViewportController::screen_to_image_uv(
-    float screen_x, float screen_y,
-    uint32_t render_w, uint32_t render_h,
-    uint32_t img_w, uint32_t img_h,
-    float &out_u, float &out_v
-) const {
-    float cx = 0.0f, cy = 0.0f, sw = 0.0f, sh = 0.0f;
-    get_screen_image_geometry(render_w, render_h, img_w, img_h, cx, cy, sw, sh);
-    if (sw <= 0.0f || sh <= 0.0f) return false;
-
-    float center_x = cx + m_transform.pan_x;
-    float center_y = cy + m_transform.pan_y;
-
-    float rel_x = (screen_x - center_x) / sw + 0.5f;
-    float rel_y = (screen_y - center_y) / sh + 0.5f;
-
-    out_u = std::clamp(rel_x, 0.0f, 1.0f);
-    out_v = std::clamp(rel_y, 0.0f, 1.0f);
-    return (rel_x >= 0.0f && rel_x <= 1.0f && rel_y >= 0.0f && rel_y <= 1.0f);
-}
-
 void ViewportController::update_snap() {
     float norm = std::fmod(m_raw_angle, 360.0f);
     if (norm < 0.0f) norm += 360.0f;

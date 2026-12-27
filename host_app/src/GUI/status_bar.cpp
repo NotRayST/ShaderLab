@@ -8,7 +8,8 @@ namespace gui {
 
 void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, float height,
                               uint32_t img_w, uint32_t img_h,
-                              float zoom_level, float pan_x, float pan_y) {
+                              float zoom_level, float pan_x, float pan_y,
+                              float display_zoom) {
     ImGui::SetNextWindowPos(ImVec2(0.0f, top_offset));
     ImGui::SetNextWindowSize(ImVec2(width, height));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 3.0f));
@@ -28,6 +29,7 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
         const float left_clip_max_x = win_x + (std::max)(10.0f, win_w - btn_area_w - 6.0f);
         ImGui::PushClipRect(ImVec2(win_x, top_offset), ImVec2(left_clip_max_x, top_offset + height), true);
 
+        const float shown_zoom = (display_zoom > 0.0f) ? display_zoom : zoom_level;
         const auto &layer_view = gui.get_active_layer_view();
         if (img_w > 0 && img_h > 0) {
             if (layer_view.valid) {
@@ -36,10 +38,10 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
                             layer_view.layer_name.c_str(),
                             layer_view.blend_mode_name.c_str(),
                             layer_view.opacity_pct,
-                            zoom_level * 100.0f, pan_x, pan_y);
+                            shown_zoom * 100.0f, pan_x, pan_y);
             } else {
                 ImGui::Text("Canvas: %ux%u | Zoom: %.0f%% | Pan: (%.0f, %.0f)",
-                            img_w, img_h, zoom_level * 100.0f, pan_x, pan_y);
+                            img_w, img_h, shown_zoom * 100.0f, pan_x, pan_y);
             }
         } else {
             ImGui::TextDisabled("No Image Loaded");

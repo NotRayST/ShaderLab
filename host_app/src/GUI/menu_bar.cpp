@@ -80,7 +80,7 @@ void render_menu_bar(GuiManager &gui) {
             ImGui::Separator();
             if (ImGui::MenuItem("Attach .sldepth File...")) {
                 std::wstring path;
-                if (open_file_dialog(gui.m_hwnd, L"ShaderLab Depth (*.sldepth)\0*.sldepth\0All Files (*.*)\0*.*\0", path)) {
+                if (open_file_dialog(gui.m_hwnd, L"Depth Sources (*.sldepth;*.png;*.jpg;*.jpeg;*.exr;*.bmp;*.tga)\0*.sldepth;*.png;*.jpg;*.jpeg;*.exr;*.bmp;*.tga\0All Files (*.*)\0*.*\0", path)) {
                     gui.m_req_attach_depth = true;
                     gui.m_attach_depth_path = path;
                 }

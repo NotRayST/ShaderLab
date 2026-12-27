@@ -88,7 +88,8 @@ public:
     void begin_frame();
     void render(uint32_t screen_w, uint32_t screen_h,
                 uint32_t img_w, uint32_t img_h,
-                float zoom_level, float pan_x, float pan_y);
+                float zoom_level, float pan_x, float pan_y,
+                float status_display_zoom = -1.0f);
     void end_frame();
 
     bool is_initialized() const { return m_initialized; }
@@ -232,6 +233,32 @@ public:
         m_req_force_exit_without_saving = false;
         return req;
     }
+
+    struct AutosaveRecoveryEntry {
+        std::wstring path;
+        std::string label;
+        uint64_t size_bytes = 0;
+    };
+    void set_autosave_recovery_entries(std::vector<AutosaveRecoveryEntry> entries) {
+        m_autosave_entries = std::move(entries);
+        m_show_autosave_modal = !m_autosave_entries.empty();
+    }
+    const std::vector<AutosaveRecoveryEntry> &get_autosave_recovery_entries() const { return m_autosave_entries; }
+    bool pop_autosave_recover_all() { bool r = m_req_autosave_recover; m_req_autosave_recover = false; return r; }
+    bool pop_autosave_discard_all() { bool r = m_req_autosave_discard; m_req_autosave_discard = false; return r; }
+
+    bool pop_remove_depth_request() { bool r = m_req_remove_depth; m_req_remove_depth = false; return r; }
+    bool pop_export_depth_png_request() { bool r = m_req_export_depth_png; m_req_export_depth_png = false; return r; }
+    bool pop_export_depth_sldepth_request() { bool r = m_req_export_depth_sldepth; m_req_export_depth_sldepth = false; return r; }
+    bool pop_open_attach_depth_dialog() { bool r = m_req_open_attach_depth_dialog; m_req_open_attach_depth_dialog = false; return r; }
+    int get_depth_input_size() const { return m_depth_input_size; }
+    float get_depth_gamma() const { return m_depth_gamma; }
+    float get_depth_near_threshold() const { return m_depth_near_thresh; }
+    float get_depth_sky_threshold() const { return m_depth_sky_thresh; }
+    bool get_depth_edge_refine() const { return m_depth_edge_refine; }
+    bool get_depth_smooth_normals() const { return m_depth_smooth_normals; }
+    int get_depth_smooth_radius() const { return m_depth_smooth_radius; }
+    float get_depth_smooth_eps() const { return m_depth_smooth_eps; }
 
     void open_unsaved_exit_modal() {
         m_show_unsaved_exit_modal = true;
@@ -650,7 +677,8 @@ public:
     friend void render_center_canvas(GuiManager &gui, float left_offset, float top_offset, float canvas_width, float canvas_height,
                                      uint32_t img_w, uint32_t img_h, float zoom_level, float pan_x, float pan_y);
     friend void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, float height,
-                                         uint32_t img_w, uint32_t img_h, float zoom_level, float pan_x, float pan_y);
+                                         uint32_t img_w, uint32_t img_h, float zoom_level, float pan_x, float pan_y,
+                                         float display_zoom);
 
 private:
     void screen_to_doc_px(float sx, float sy, float &out_dx, float &out_dy) const;
@@ -819,6 +847,22 @@ private:
     bool m_show_shortcuts_dialog = false;
     bool m_show_prefs_modal = false;
     bool m_show_new_image_modal = false;
+    bool m_show_autosave_modal = false;
+    bool m_req_autosave_recover = false;
+    bool m_req_autosave_discard = false;
+    std::vector<AutosaveRecoveryEntry> m_autosave_entries;
+    bool m_req_remove_depth = false;
+    bool m_req_export_depth_png = false;
+    bool m_req_export_depth_sldepth = false;
+    bool m_req_open_attach_depth_dialog = false;
+    int m_depth_input_size = 2016;
+    float m_depth_gamma = 1.0f;
+    float m_depth_near_thresh = 0.0f;
+    float m_depth_sky_thresh = 0.0f;
+    bool m_depth_edge_refine = false;
+    bool m_depth_smooth_normals = false;
+    int m_depth_smooth_radius = 8;
+    float m_depth_smooth_eps = 1e-3f;
     bool m_req_new_blank_image = false;
     NewBlankImageRequest m_new_blank_image_req{};
     bool m_req_open_image_dialog = false;

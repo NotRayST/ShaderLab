@@ -496,7 +496,6 @@ bool LayerStack::delete_active_layer(ID3D11Device *device) {
 
     if (layers.size() <= 1) {
         DocumentLayer &only = layers[0];
-        if (only.lock_pixels) return false;
         uint32_t w = (doc_width > 0) ? doc_width : only.width;
         uint32_t h = (doc_height > 0) ? doc_height : only.height;
         only.name = "Layer 1";
@@ -527,9 +526,6 @@ bool LayerStack::delete_active_layer(ID3D11Device *device) {
         return true;
     }
 
-    if (layers[static_cast<size_t>(active_index)].lock_pixels) {
-        return false;
-    }
     layers.erase(layers.begin() + active_index);
     if (active_index >= static_cast<int>(layers.size())) {
         active_index = static_cast<int>(layers.size()) - 1;

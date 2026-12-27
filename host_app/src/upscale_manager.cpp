@@ -46,7 +46,26 @@ std::wstring to_wide_utf8(const std::string &s) {
     return out;
 }
 
-bool download_file_url(const std::string &url, const std::filesystem::path &dst, std::string &out_err) {
+bool wait_process_cancelable(HANDLE h_proc, const std::atomic<bool> &cancel_flag, DWORD timeout_ms = 600000) {
+    DWORD elapsed = 0;
+    constexpr DWORD kStep = 100;
+    while (elapsed < timeout_ms) {
+        DWORD wr = WaitForSingleObject(h_proc, kStep);
+        if (wr == WAIT_OBJECT_0) return true;
+        if (cancel_flag.load()) {
+            TerminateProcess(h_proc, 1);
+            WaitForSingleObject(h_proc, 2000);
+            return false;
+        }
+        elapsed += kStep;
+    }
+    TerminateProcess(h_proc, 1);
+    WaitForSingleObject(h_proc, 2000);
+    return false;
+}
+
+bool download_file_url(const std::string &url, const std::filesystem::path &dst, std::string &out_err,
+                       const std::atomic<bool> *cancel_flag = nullptr) {
     std::error_code ec;
     std::filesystem::create_directories(dst.parent_path(), ec);
     std::filesystem::path tmp = dst;
@@ -63,7 +82,13 @@ bool download_file_url(const std::string &url, const std::filesystem::path &dst,
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         ScopedHandle h_proc(pi.hProcess);
         ScopedHandle h_thread(pi.hThread);
-        WaitForSingleObject(h_proc.get(), INFINITE);
+        bool finished = cancel_flag ? wait_process_cancelable(h_proc.get(), *cancel_flag)
+                                    : (WaitForSingleObject(h_proc.get(), 600000) == WAIT_OBJECT_0);
+        if (!finished) {
+            std::filesystem::remove(tmp, ec);
+            out_err = (cancel_flag && cancel_flag->load()) ? "Download cancelled." : "Download timed out.";
+            return false;
+        }
         DWORD exit_code = 1;
         GetExitCodeProcess(h_proc.get(), &exit_code);
         if (exit_code == 0 && std::filesystem::exists(tmp, ec) && std::filesystem::file_size(tmp, ec) > 0) {
@@ -73,6 +98,12 @@ bool download_file_url(const std::string &url, const std::filesystem::path &dst,
             std::filesystem::remove(tmp, ec);
             if (!ec) return true;
         }
+    }
+
+    if (cancel_flag && cancel_flag->load()) {
+        std::filesystem::remove(tmp, ec);
+        out_err = "Download cancelled.";
+        return false;
     }
 
     // fallback to Win32 urlmon
@@ -288,6 +319,7 @@ void UpscaleManager::download_model_async(int model_idx) {
     const UpscaleModelSpec spec = cat[safe_idx];
     const std::filesystem::path dst = get_model_path(safe_idx);
 
+    m_cancel_requested.store(false);
     m_downloading.store(true);
     m_progress_pct.store(2);
     {
@@ -298,7 +330,7 @@ void UpscaleManager::download_model_async(int model_idx) {
 
     m_download_thread = std::thread([this, spec, dst]() {
         std::string err;
-        bool ok = download_file_url(spec.url, dst, err);
+        bool ok = download_file_url(spec.url, dst, err, &m_cancel_requested);
         std::error_code ec;
         if (ok && (!std::filesystem::exists(dst, ec) || std::filesystem::file_size(dst, ec) < spec.expected_min_bytes)) {
             std::filesystem::remove(dst, ec);
@@ -490,7 +522,7 @@ bool UpscaleManager::start_upscale(
                 psi.wShowWindow = SW_HIDE;
                 PROCESS_INFORMATION ppi{};
                 if (CreateProcessW(nullptr, pip_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &psi, &ppi)) {
-                    WaitForSingleObject(ppi.hProcess, INFINITE);
+                    wait_process_cancelable(ppi.hProcess, m_cancel_requested, 300000);
                     CloseHandle(ppi.hProcess);
                     CloseHandle(ppi.hThread);
                 }
@@ -521,7 +553,7 @@ bool UpscaleManager::start_upscale(
         wchar_t blend_buf[32] = {};
         swprintf_s(blend_buf, L"%.4f", std::clamp(job_settings.blend_strength, 0.0f, 1.0f));
         cmd += blend_buf;
-        cmd += L" --auto-download ";
+        cmd += job_settings.auto_download ? L" --auto-download " : L" --no-auto-download ";
         cmd += job_settings.use_fp16 ? L"--fp16 " : L"--no-fp16 ";
         cmd += job_settings.upscale_alpha ? L"--upscale-alpha" : L"--no-upscale-alpha";
 
@@ -744,7 +776,9 @@ void UpscaleManager::render_upscale_tab(
     if (!model_ready) {
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.32f, 1.0f),
-            "Checkpoint not cached locally; it will download automatically when upscaling starts.");
+            m_settings.auto_download
+                ? "Checkpoint not cached locally; it will download automatically when upscaling starts."
+                : "Checkpoint not cached locally. Click Download Model Now or enable Auto-download.");
         ImGui::PopTextWrapPos();
         if (ImGui::SmallButton("Download Model Now")) {
             download_model_async(m_settings.model_idx);
@@ -788,7 +822,7 @@ void UpscaleManager::render_upscale_tab(
             m_settings.custom_width = std::clamp(m_settings.custom_width, 16, 16384);
             if (m_settings.lock_aspect && img_w > 0 && img_h > 0) {
                 double aspect = static_cast<double>(img_h) / static_cast<double>(img_w);
-                m_settings.custom_height = std::max(16, static_cast<int>(std::llround(m_settings.custom_width * aspect)));
+                m_settings.custom_height = std::clamp(static_cast<int>(std::llround(m_settings.custom_width * aspect)), 16, 16384);
             }
         }
 
@@ -800,7 +834,7 @@ void UpscaleManager::render_upscale_tab(
             m_settings.custom_height = std::clamp(m_settings.custom_height, 16, 16384);
             if (m_settings.lock_aspect && img_w > 0 && img_h > 0) {
                 double aspect = static_cast<double>(img_w) / static_cast<double>(img_h);
-                m_settings.custom_width = std::max(16, static_cast<int>(std::llround(m_settings.custom_height * aspect)));
+                m_settings.custom_width = std::clamp(static_cast<int>(std::llround(m_settings.custom_height * aspect)), 16, 16384);
             }
         }
         ImGui::Checkbox("Lock Aspect Ratio", &m_settings.lock_aspect);
@@ -860,6 +894,7 @@ void UpscaleManager::render_upscale_tab(
 
     ImGui::Checkbox("Upscale & Preserve Alpha", &m_settings.upscale_alpha);
     ImGui::Checkbox("CUDA FP16 Half Precision", &m_settings.use_fp16);
+    ImGui::Checkbox("Auto-download missing model", &m_settings.auto_download);
 
     if (busy) ImGui::EndDisabled();
 

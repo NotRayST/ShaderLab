@@ -473,7 +473,7 @@ bool render_layers_panel(
     ImGui::EndDisabled();
     gui.register_dom_last_item("layers_btn_merge", "Merge Down", "button", false, can_merge);
 
-    bool can_del = has_active && !active->lock_pixels;
+    bool can_del = has_active;
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_del);
     if (ImGui::Button("Del##lbtn_del", ImVec2(btn_w, 0.0f))) {

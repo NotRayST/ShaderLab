@@ -60,21 +60,6 @@ public:
     // computes the rotated bounding box dimensions for the export canvas
     static void get_rotated_aabb(uint32_t in_w, uint32_t in_h, float angle_deg, uint32_t &out_w, uint32_t &out_h);
 
-    // helpers to get the screen-space image center and image dims on screen
-    void get_screen_image_geometry(
-        uint32_t render_w, uint32_t render_h,
-        uint32_t img_w, uint32_t img_h,
-        float &out_cx, float &out_cy,
-        float &out_screen_w, float &out_screen_h
-    ) const;
-
-    bool screen_to_image_uv(
-        float screen_x, float screen_y,
-        uint32_t render_w, uint32_t render_h,
-        uint32_t img_w, uint32_t img_h,
-        float &out_u, float &out_v
-    ) const;
-
     void set_lock_zoom(bool l) { m_lock_zoom = l; }
     bool is_lock_zoom() const { return m_lock_zoom; }
     void set_lock_rotate(bool l) { m_lock_rotate = l; }

@@ -1,5 +1,6 @@
 #include "backbuffer_dump.h"
 #include "image_loader.h"
+#include "project_lifecycle_ops.h"
 #include <algorithm>
 #include <cctype>
 #include <iostream>
@@ -101,6 +102,13 @@ bool BackbufferDump::save_texture_to_file(ID3D11Device *device, ID3D11DeviceCont
         return false;
     }
 
+    // Use lifecycle_ops readback so HDR R16G16B16A16_FLOAT and B8G8R8X8 textures decode properly
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    if (lifecycle_ops::readback_texture_rgba(device, context, src_tex, rgba, w, h, !preserve_alpha)) {
+        return write_mapped_rgba_to_file(rgba.data(), w * 4u, w, h, false, preserve_alpha, output_path);
+    }
+
     D3D11_TEXTURE2D_DESC src_desc = {};
     src_tex->GetDesc(&src_desc);
     if (src_desc.Width == 0 || src_desc.Height == 0) {
@@ -135,7 +143,10 @@ bool BackbufferDump::save_texture_to_file(ID3D11Device *device, ID3D11DeviceCont
         return false;
     }
 
-    bool is_bgra = (src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    bool is_bgra = (src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                    src_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                    src_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                    src_desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
     bool ok = write_mapped_rgba_to_file(static_cast<const uint8_t *>(mapped.pData), mapped.RowPitch, src_desc.Width, src_desc.Height, is_bgra, preserve_alpha, output_path);
     context->Unmap(staging.Get(), 0);
     return ok;
