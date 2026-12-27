@@ -189,6 +189,22 @@ int CliRender::execute(const CliOptions &opts) {
         return 1;
     }
 
+    {
+        wchar_t exe_path_buf[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe_path_buf, MAX_PATH);
+        fs::path exe_dir = fs::path(exe_path_buf).parent_path();
+        std::error_code ec;
+        if (!fs::exists(exe_dir / L"dxgi.dll", ec) || !fs::exists(exe_dir / L"ShaderLab.addon", ec)) {
+            const char *msg = "ReShade runtime (dxgi.dll / ShaderLab.addon) not found next to ShaderLab.exe; 'render' requires ReShade.";
+            if (opts.json_output) {
+                std::cout << "{\n  \"success\": false,\n  \"error\": \"" << json_escape(msg) << "\"\n}\n";
+            } else {
+                std::cerr << "Error: " << msg << "\n";
+            }
+            return 1;
+        }
+    }
+
     // configure reshade preset and search paths in ini with RAII guard to restore on exit
     fs::path ini_path = find_reshade_ini_path();
     ReShadeIniGuard ini_guard(ini_path);

@@ -64,6 +64,45 @@ bool wait_process_cancelable(HANDLE h_proc, const std::atomic<bool> &cancel_flag
     return false;
 }
 
+class UpscaleDownloadCallback : public IBindStatusCallback {
+public:
+    explicit UpscaleDownloadCallback(const std::atomic<bool> *cancel_flag)
+        : m_cancel(cancel_flag) {}
+    virtual ~UpscaleDownloadCallback() = default;
+
+    STDMETHOD(QueryInterface)(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IBindStatusCallback) {
+            *ppv = static_cast<IBindStatusCallback *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHOD_(ULONG, AddRef)() override { return ++m_ref; }
+    STDMETHOD_(ULONG, Release)() override {
+        ULONG r = --m_ref;
+        if (r == 0) delete this;
+        return r;
+    }
+    STDMETHOD(OnStartBinding)(DWORD, IBinding *) override { return S_OK; }
+    STDMETHOD(GetPriority)(LONG *) override { return S_OK; }
+    STDMETHOD(OnLowResource)(DWORD) override { return S_OK; }
+    STDMETHOD(OnProgress)(ULONG, ULONG, ULONG, LPCWSTR) override {
+        if (m_cancel && m_cancel->load()) return E_ABORT;
+        return S_OK;
+    }
+    STDMETHOD(OnStopBinding)(HRESULT, LPCWSTR) override { return S_OK; }
+    STDMETHOD(GetBindInfo)(DWORD *, BINDINFO *) override { return S_OK; }
+    STDMETHOD(OnDataAvailable)(DWORD, DWORD, FORMATETC *, STGMEDIUM *) override { return S_OK; }
+    STDMETHOD(OnObjectAvailable)(REFIID, IUnknown *) override { return S_OK; }
+
+private:
+    const std::atomic<bool> *m_cancel = nullptr;
+    std::atomic<ULONG> m_ref{ 1 };
+};
+
 bool download_file_url(const std::string &url, const std::filesystem::path &dst, std::string &out_err,
                        const std::atomic<bool> *cancel_flag = nullptr) {
     std::error_code ec;
@@ -107,7 +146,9 @@ bool download_file_url(const std::string &url, const std::filesystem::path &dst,
     }
 
     // fallback to Win32 urlmon
-    HRESULT hr = URLDownloadToFileW(nullptr, to_wide_utf8(url).c_str(), tmp.c_str(), 0, nullptr);
+    auto *cb = new UpscaleDownloadCallback(cancel_flag);
+    HRESULT hr = URLDownloadToFileW(nullptr, to_wide_utf8(url).c_str(), tmp.c_str(), 0, cb);
+    cb->Release();
     if (SUCCEEDED(hr) && std::filesystem::exists(tmp, ec) && std::filesystem::file_size(tmp, ec) > 0) {
         std::filesystem::rename(tmp, dst, ec);
         if (!ec) return true;
@@ -201,10 +242,15 @@ const std::vector<UpscaleModelSpec> &UpscaleManager::get_model_catalog() {
 }
 
 std::filesystem::path UpscaleManager::get_script_path() const {
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(m_state_mutex);
+        ws_root = m_workspace_root;
+    }
     const std::filesystem::path exe_dir = get_executable_dir();
     std::vector<std::filesystem::path> candidates = {
         exe_dir / "tools" / "upscale" / "run_upscale.py",
-        m_workspace_root / "tools" / "upscale" / "run_upscale.py",
+        ws_root / "tools" / "upscale" / "run_upscale.py",
         std::filesystem::current_path() / "tools" / "upscale" / "run_upscale.py",
         exe_dir.parent_path() / "tools" / "upscale" / "run_upscale.py",
         exe_dir.parent_path().parent_path() / "tools" / "upscale" / "run_upscale.py"
@@ -215,8 +261,8 @@ std::filesystem::path UpscaleManager::get_script_path() const {
             return c;
         }
     }
-    if (!m_workspace_root.empty()) {
-        return m_workspace_root / "tools" / "upscale" / "run_upscale.py";
+    if (!ws_root.empty()) {
+        return ws_root / "tools" / "upscale" / "run_upscale.py";
     }
     return exe_dir / "tools" / "upscale" / "run_upscale.py";
 }
@@ -267,14 +313,19 @@ void UpscaleManager::set_error(const std::string &err) {
 }
 
 std::string UpscaleManager::find_python_executable() const {
+    std::filesystem::path ws_root;
+    {
+        std::lock_guard<std::mutex> lock(m_state_mutex);
+        ws_root = m_workspace_root;
+    }
     const std::filesystem::path exe_dir = get_executable_dir();
     std::vector<std::filesystem::path> candidates = {
         exe_dir / "tools" / "python" / "python.exe",
-        m_workspace_root / "tools" / "python" / "python.exe",
+        ws_root / "tools" / "python" / "python.exe",
         exe_dir / "tools" / "depth_anything_v2" / "venv" / "Scripts" / "python.exe",
-        m_workspace_root / "tools" / "depth_anything_v2" / "venv" / "Scripts" / "python.exe",
+        ws_root / "tools" / "depth_anything_v2" / "venv" / "Scripts" / "python.exe",
         exe_dir / "tools" / "lama" / "venv" / "Scripts" / "python.exe",
-        m_workspace_root / "tools" / "lama" / "venv" / "Scripts" / "python.exe",
+        ws_root / "tools" / "lama" / "venv" / "Scripts" / "python.exe",
         "C:\\Python314\\python.exe",
         "C:\\Python313\\python.exe",
         "C:\\Python312\\python.exe",
@@ -329,18 +380,24 @@ void UpscaleManager::download_model_async(int model_idx) {
     }
 
     m_download_thread = std::thread([this, spec, dst]() {
-        std::string err;
-        bool ok = download_file_url(spec.url, dst, err, &m_cancel_requested);
-        std::error_code ec;
-        if (ok && (!std::filesystem::exists(dst, ec) || std::filesystem::file_size(dst, ec) < spec.expected_min_bytes)) {
-            std::filesystem::remove(dst, ec);
-            err = "Downloaded model file was smaller than expected.";
-            ok = false;
-        }
-        if (ok) {
-            set_status("Model ready", 100);
-        } else {
-            set_error(err);
+        try {
+            std::string err;
+            bool ok = download_file_url(spec.url, dst, err, &m_cancel_requested);
+            std::error_code ec;
+            if (ok && (!std::filesystem::exists(dst, ec) || std::filesystem::file_size(dst, ec) < spec.expected_min_bytes)) {
+                std::filesystem::remove(dst, ec);
+                err = "Downloaded model file was smaller than expected.";
+                ok = false;
+            }
+            if (ok) {
+                set_status("Model ready", 100);
+            } else {
+                set_error(err);
+            }
+        } catch (const std::exception &e) {
+            set_error(std::string("Download error: ") + e.what());
+        } catch (...) {
+            set_error("Download error: unexpected exception");
         }
         m_downloading.store(false);
     });
@@ -352,16 +409,20 @@ void UpscaleManager::compute_target_dimensions(uint32_t src_w, uint32_t src_h, u
         out_h = 0;
         return;
     }
+    uint64_t w = 0;
+    uint64_t h = 0;
     if (m_settings.scale_mode == 0) {
-        out_w = src_w * 2;
-        out_h = src_h * 2;
+        w = static_cast<uint64_t>(src_w) * 2ULL;
+        h = static_cast<uint64_t>(src_h) * 2ULL;
     } else if (m_settings.scale_mode == 1) {
-        out_w = src_w * 4;
-        out_h = src_h * 4;
+        w = static_cast<uint64_t>(src_w) * 4ULL;
+        h = static_cast<uint64_t>(src_h) * 4ULL;
     } else {
-        out_w = static_cast<uint32_t>(std::max(16, m_settings.custom_width));
-        out_h = static_cast<uint32_t>(std::max(16, m_settings.custom_height));
+        w = static_cast<uint64_t>(std::max(16, m_settings.custom_width));
+        h = static_cast<uint64_t>(std::max(16, m_settings.custom_height));
     }
+    out_w = static_cast<uint32_t>(std::min<uint64_t>(w, 16384ULL));
+    out_h = static_cast<uint32_t>(std::min<uint64_t>(h, 16384ULL));
 }
 
 bool UpscaleManager::upscale_depth_sidecar_bilinear(
@@ -495,202 +556,225 @@ bool UpscaleManager::start_upscale(
     m_running.store(true);
 
     m_worker_thread = std::thread([=]() {
-        // Optional on-demand install of lightweight MIT spandrel if RealPLKSR selected and not yet installed
-        if (spec.requires_spandrel) {
-            std::filesystem::path local_sp = script_path.parent_path() / "site-packages";
-            std::wstring check_cmd = L"\"" + to_wide_utf8(py_exe) + L"\" -c \"import sys; sys.path.insert(0, r'" +
-                local_sp.wstring() + L"'); import spandrel\"";
-            STARTUPINFOW csi{};
-            csi.cb = sizeof(csi);
-            csi.dwFlags = STARTF_USESHOWWINDOW;
-            csi.wShowWindow = SW_HIDE;
-            PROCESS_INFORMATION cpi{};
-            DWORD test_exit = 1;
-            if (CreateProcessW(nullptr, check_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &csi, &cpi)) {
-                WaitForSingleObject(cpi.hProcess, 15000);
-                GetExitCodeProcess(cpi.hProcess, &test_exit);
-                CloseHandle(cpi.hProcess);
-                CloseHandle(cpi.hThread);
-            }
-            if (test_exit != 0) {
-                set_status("Installing Spandrel (MIT)...", 3);
-                std::wstring pip_cmd = L"\"" + to_wide_utf8(py_exe) + L"\" -m pip install --no-deps --target \"" +
-                    local_sp.wstring() + L"\" spandrel typing-extensions safetensors einops";
-                STARTUPINFOW psi{};
-                psi.cb = sizeof(psi);
-                psi.dwFlags = STARTF_USESHOWWINDOW;
-                psi.wShowWindow = SW_HIDE;
-                PROCESS_INFORMATION ppi{};
-                if (CreateProcessW(nullptr, pip_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &psi, &ppi)) {
-                    wait_process_cancelable(ppi.hProcess, m_cancel_requested, 300000);
-                    CloseHandle(ppi.hProcess);
-                    CloseHandle(ppi.hThread);
+        try {
+            // Optional on-demand install of lightweight MIT spandrel if RealPLKSR selected and not yet installed
+            if (spec.requires_spandrel) {
+                std::filesystem::path local_sp = script_path.parent_path() / "site-packages";
+                std::wstring check_cmd = L"\"" + to_wide_utf8(py_exe) + L"\" -c \"import sys; sys.path.insert(0, r'" +
+                    local_sp.wstring() + L"'); import spandrel\"";
+                STARTUPINFOW csi{};
+                csi.cb = sizeof(csi);
+                csi.dwFlags = STARTF_USESHOWWINDOW;
+                csi.wShowWindow = SW_HIDE;
+                PROCESS_INFORMATION cpi{};
+                DWORD test_exit = 1;
+                if (CreateProcessW(nullptr, check_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &csi, &cpi)) {
+                    WaitForSingleObject(cpi.hProcess, 15000);
+                    GetExitCodeProcess(cpi.hProcess, &test_exit);
+                    CloseHandle(cpi.hProcess);
+                    CloseHandle(cpi.hThread);
                 }
-            }
-        }
-
-        std::wstring cmd;
-        cmd.reserve(1024);
-        cmd += L"\"";
-        cmd += to_wide_utf8(py_exe);
-        cmd += L"\" \"";
-        cmd += script_path.wstring();
-        cmd += L"\" --input \"";
-        cmd += input_image_path.wstring();
-        cmd += L"\" --output \"";
-        cmd += out_image_path.wstring();
-        cmd += L"\" --model \"";
-        cmd += to_wide_utf8(spec.key);
-        cmd += L"\" --model-dir \"";
-        cmd += models_dir.wstring();
-        cmd += L"\" --target-width ";
-        cmd += std::to_wstring(target_w);
-        cmd += L" --target-height ";
-        cmd += std::to_wstring(target_h);
-        cmd += L" --tile ";
-        cmd += std::to_wstring(tile_px);
-        cmd += L" --tile-pad 32 --blend ";
-        wchar_t blend_buf[32] = {};
-        swprintf_s(blend_buf, L"%.4f", std::clamp(job_settings.blend_strength, 0.0f, 1.0f));
-        cmd += blend_buf;
-        cmd += job_settings.auto_download ? L" --auto-download " : L" --no-auto-download ";
-        cmd += job_settings.use_fp16 ? L"--fp16 " : L"--no-fp16 ";
-        cmd += job_settings.upscale_alpha ? L"--upscale-alpha" : L"--no-upscale-alpha";
-
-        SECURITY_ATTRIBUTES sa{};
-        sa.nLength = sizeof(sa);
-        sa.bInheritHandle = TRUE;
-
-        HANDLE read_pipe_raw = nullptr;
-        HANDLE write_pipe_raw = nullptr;
-        if (!CreatePipe(&read_pipe_raw, &write_pipe_raw, &sa, 0)) {
-            std::lock_guard<std::mutex> lock(m_state_mutex);
-            m_last_error = "Failed to create upscaler stdout pipe.";
-            m_status_message = "Error";
-            m_completed_error = m_last_error;
-            m_has_completed = true;
-            m_completed_ok = false;
-            m_running.store(false);
-            return;
-        }
-        ScopedHandle read_pipe(read_pipe_raw);
-        ScopedHandle write_pipe(write_pipe_raw);
-        SetHandleInformation(read_pipe.get(), HANDLE_FLAG_INHERIT, 0);
-
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        si.hStdOutput = write_pipe.get();
-        si.hStdError = write_pipe.get();
-        si.wShowWindow = SW_HIDE;
-
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            std::lock_guard<std::mutex> lock(m_state_mutex);
-            m_last_error = "Failed to launch upscaler Python process.";
-            m_status_message = "Error";
-            m_completed_error = m_last_error;
-            m_has_completed = true;
-            m_completed_ok = false;
-            m_running.store(false);
-            return;
-        }
-
-        // close parent write end so ReadFile gets EOF cleanly on process exit
-        write_pipe.reset();
-
-        {
-            std::lock_guard<std::mutex> lock(m_state_mutex);
-            m_active_process = pi.hProcess;
-        }
-        ScopedHandle h_thread(pi.hThread);
-
-        std::string tail_logs;
-        std::string line_acc;
-        char read_buf[1024];
-        DWORD bytes_read = 0;
-        while (ReadFile(read_pipe.get(), read_buf, sizeof(read_buf) - 1, &bytes_read, nullptr) && bytes_read > 0) {
-            read_buf[bytes_read] = '\0';
-            line_acc.append(read_buf, bytes_read);
-
-            size_t pos = 0;
-            while ((pos = line_acc.find('\n')) != std::string::npos) {
-                std::string line = line_acc.substr(0, pos);
-                line_acc.erase(0, pos + 1);
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
-                    line.pop_back();
-                }
-                if (line.empty()) continue;
-
-                const std::string prefix = "[PROGRESS] ";
-                if (line.rfind(prefix, 0) == 0) {
-                    size_t colon = line.find(':', prefix.size());
-                    if (colon != std::string::npos) {
-                        int pct = atoi(line.substr(prefix.size(), colon - prefix.size()).c_str());
-                        std::string msg = line.substr(colon + 1);
-                        size_t first_ns = msg.find_first_not_of(" \t");
-                        if (first_ns != std::string::npos) msg.erase(0, first_ns);
-                        set_status(msg, do_depth ? std::min(96, pct) : pct);
+                if (test_exit != 0) {
+                    set_status("Installing Spandrel (MIT)...", 3);
+                    std::wstring pip_cmd = L"\"" + to_wide_utf8(py_exe) + L"\" -m pip install --no-deps --target \"" +
+                        local_sp.wstring() + L"\" spandrel typing-extensions safetensors einops";
+                    STARTUPINFOW psi{};
+                    psi.cb = sizeof(psi);
+                    psi.dwFlags = STARTF_USESHOWWINDOW;
+                    psi.wShowWindow = SW_HIDE;
+                    PROCESS_INFORMATION ppi{};
+                    if (CreateProcessW(nullptr, pip_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &psi, &ppi)) {
+                        wait_process_cancelable(ppi.hProcess, m_cancel_requested, 300000);
+                        CloseHandle(ppi.hProcess);
+                        CloseHandle(ppi.hThread);
                     }
+                }
+            }
+
+            std::wstring cmd;
+            cmd.reserve(1024);
+            cmd += L"\"";
+            cmd += to_wide_utf8(py_exe);
+            cmd += L"\" \"";
+            cmd += script_path.wstring();
+            cmd += L"\" --input \"";
+            cmd += input_image_path.wstring();
+            cmd += L"\" --output \"";
+            cmd += out_image_path.wstring();
+            cmd += L"\" --model \"";
+            cmd += to_wide_utf8(spec.key);
+            cmd += L"\" --model-dir \"";
+            cmd += models_dir.wstring();
+            cmd += L"\" --target-width ";
+            cmd += std::to_wstring(target_w);
+            cmd += L" --target-height ";
+            cmd += std::to_wstring(target_h);
+            cmd += L" --tile ";
+            cmd += std::to_wstring(tile_px);
+            cmd += L" --tile-pad 32 --blend ";
+            wchar_t blend_buf[32] = {};
+            swprintf_s(blend_buf, L"%.4f", std::clamp(job_settings.blend_strength, 0.0f, 1.0f));
+            cmd += blend_buf;
+            cmd += job_settings.auto_download ? L" --auto-download " : L" --no-auto-download ";
+            cmd += job_settings.use_fp16 ? L"--fp16 " : L"--no-fp16 ";
+            cmd += job_settings.upscale_alpha ? L"--upscale-alpha" : L"--no-upscale-alpha";
+
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(sa);
+            sa.bInheritHandle = TRUE;
+
+            HANDLE read_pipe_raw = nullptr;
+            HANDLE write_pipe_raw = nullptr;
+            if (!CreatePipe(&read_pipe_raw, &write_pipe_raw, &sa, 0)) {
+                std::lock_guard<std::mutex> lock(m_state_mutex);
+                m_last_error = "Failed to create upscaler stdout pipe.";
+                m_status_message = "Error";
+                m_completed_error = m_last_error;
+                m_has_completed = true;
+                m_completed_ok = false;
+                m_running.store(false);
+                return;
+            }
+            ScopedHandle read_pipe(read_pipe_raw);
+            ScopedHandle write_pipe(write_pipe_raw);
+            SetHandleInformation(read_pipe.get(), HANDLE_FLAG_INHERIT, 0);
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+            si.hStdOutput = write_pipe.get();
+            si.hStdError = write_pipe.get();
+            si.wShowWindow = SW_HIDE;
+
+            PROCESS_INFORMATION pi{};
+            if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                std::lock_guard<std::mutex> lock(m_state_mutex);
+                m_last_error = "Failed to launch upscaler Python process.";
+                m_status_message = "Error";
+                m_completed_error = m_last_error;
+                m_has_completed = true;
+                m_completed_ok = false;
+                m_running.store(false);
+                return;
+            }
+
+            // close parent write end so ReadFile gets EOF cleanly on process exit
+            write_pipe.reset();
+
+            ScopedHandle h_proc(pi.hProcess);
+            ScopedHandle h_thread(pi.hThread);
+            {
+                std::lock_guard<std::mutex> lock(m_state_mutex);
+                m_active_process = h_proc.get();
+            }
+
+            std::string tail_logs;
+            std::string line_acc;
+            char read_buf[1024];
+            DWORD bytes_read = 0;
+            while (ReadFile(read_pipe.get(), read_buf, sizeof(read_buf) - 1, &bytes_read, nullptr) && bytes_read > 0) {
+                read_buf[bytes_read] = '\0';
+                line_acc.append(read_buf, bytes_read);
+
+                size_t pos = 0;
+                while ((pos = line_acc.find('\n')) != std::string::npos) {
+                    std::string line = line_acc.substr(0, pos);
+                    line_acc.erase(0, pos + 1);
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+                        line.pop_back();
+                    }
+                    if (line.empty()) continue;
+
+                    const std::string prefix = "[PROGRESS] ";
+                    if (line.rfind(prefix, 0) == 0) {
+                        size_t colon = line.find(':', prefix.size());
+                        if (colon != std::string::npos) {
+                            int pct = atoi(line.substr(prefix.size(), colon - prefix.size()).c_str());
+                            std::string msg = line.substr(colon + 1);
+                            size_t first_ns = msg.find_first_not_of(" \t");
+                            if (first_ns != std::string::npos) msg.erase(0, first_ns);
+                            set_status(msg, do_depth ? std::min(96, pct) : pct);
+                        }
+                    } else {
+                        if (tail_logs.size() > 2048) {
+                            tail_logs.erase(0, tail_logs.size() - 1024);
+                        }
+                        tail_logs += line + "\n";
+                    }
+                }
+            }
+
+            WaitForSingleObject(h_proc.get(), INFINITE);
+            DWORD exit_code = 1;
+            GetExitCodeProcess(h_proc.get(), &exit_code);
+            {
+                std::lock_guard<std::mutex> lock(m_state_mutex);
+                m_active_process = nullptr;
+            }
+            h_proc.reset();
+
+            std::error_code inner_ec;
+            bool ok = (exit_code == 0) && !m_cancel_requested.load() && std::filesystem::exists(out_image_path, inner_ec);
+            std::string err_msg;
+            std::filesystem::path final_depth_path;
+
+            if (!ok) {
+                if (m_cancel_requested.load()) {
+                    err_msg = "Upscale cancelled.";
+                } else if (!tail_logs.empty()) {
+                    err_msg = tail_logs;
                 } else {
-                    if (tail_logs.size() > 2048) {
-                        tail_logs.erase(0, tail_logs.size() - 1024);
-                    }
-                    tail_logs += line + "\n";
+                    err_msg = "Upscaler exited with code " + std::to_string(exit_code);
+                }
+            } else if (do_depth) {
+                set_status("Upscaling companion .sldepth...", 98);
+                std::string depth_err;
+                if (upscale_depth_sidecar_bilinear(input_depth_path, out_depth_path, target_w, target_h, depth_err)) {
+                    final_depth_path = out_depth_path;
+                } else if (!depth_err.empty()) {
+                    err_msg = "Depth sidecar upscale failed: " + depth_err;
                 }
             }
-        }
 
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD exit_code = 1;
-        GetExitCodeProcess(pi.hProcess, &exit_code);
-        {
+            {
+                std::lock_guard<std::mutex> lock(m_state_mutex);
+                m_has_completed = true;
+                m_completed_ok = ok;
+                if (ok) {
+                    m_completed_image_path = out_image_path;
+                    m_completed_depth_path = final_depth_path;
+                    m_completed_error = err_msg;
+                    m_last_error = err_msg;
+                    m_status_message = err_msg.empty() ? "Upscale complete" : "Upscale complete (depth warning)";
+                    m_progress_pct.store(100);
+                } else {
+                    m_completed_image_path.clear();
+                    m_completed_depth_path.clear();
+                    m_completed_error = err_msg;
+                    m_last_error = err_msg;
+                    m_status_message = m_cancel_requested.load() ? "Cancelled" : "Error";
+                }
+            }
+        } catch (const std::exception &e) {
             std::lock_guard<std::mutex> lock(m_state_mutex);
             m_active_process = nullptr;
-        }
-        CloseHandle(pi.hProcess);
-
-        std::error_code inner_ec;
-        bool ok = (exit_code == 0) && !m_cancel_requested.load() && std::filesystem::exists(out_image_path, inner_ec);
-        std::string err_msg;
-        std::filesystem::path final_depth_path;
-
-        if (!ok) {
-            if (m_cancel_requested.load()) {
-                err_msg = "Upscale cancelled.";
-            } else if (!tail_logs.empty()) {
-                err_msg = tail_logs;
-            } else {
-                err_msg = "Upscaler exited with code " + std::to_string(exit_code);
-            }
-        } else if (do_depth) {
-            set_status("Upscaling companion .sldepth...", 98);
-            std::string depth_err;
-            if (upscale_depth_sidecar_bilinear(input_depth_path, out_depth_path, target_w, target_h, depth_err)) {
-                final_depth_path = out_depth_path;
-            } else if (!depth_err.empty()) {
-                err_msg = "Depth sidecar upscale failed: " + depth_err;
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(m_state_mutex);
             m_has_completed = true;
-            m_completed_ok = ok;
-            if (ok) {
-                m_completed_image_path = out_image_path;
-                m_completed_depth_path = final_depth_path;
-                m_completed_error = err_msg;
-                m_last_error = err_msg;
-                m_status_message = err_msg.empty() ? "Upscale complete" : "Upscale complete (depth warning)";
-                m_progress_pct.store(100);
-            } else {
-                m_completed_image_path.clear();
-                m_completed_depth_path.clear();
-                m_completed_error = err_msg;
-                m_last_error = err_msg;
-                m_status_message = m_cancel_requested.load() ? "Cancelled" : "Error";
-            }
+            m_completed_ok = false;
+            m_completed_image_path.clear();
+            m_completed_depth_path.clear();
+            m_completed_error = std::string("Upscale error: ") + e.what();
+            m_last_error = m_completed_error;
+            m_status_message = "Error";
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(m_state_mutex);
+            m_active_process = nullptr;
+            m_has_completed = true;
+            m_completed_ok = false;
+            m_completed_image_path.clear();
+            m_completed_depth_path.clear();
+            m_completed_error = "Upscale error: unexpected exception";
+            m_last_error = m_completed_error;
+            m_status_message = "Error";
         }
         m_running.store(false);
     });

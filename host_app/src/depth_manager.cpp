@@ -17,11 +17,52 @@
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "urlmon.lib")
 
+#ifndef STBI_WINDOWS_UTF8
+#define STBI_WINDOWS_UTF8
+#endif
+#ifndef STBIW_WINDOWS_UTF8
+#define STBIW_WINDOWS_UTF8
+#endif
 #include "../../third_party/stb/stb_image.h"
 #include "../../third_party/stb/stb_image_write.h"
 #include "../../third_party/miniz/miniz.h"
 
 namespace fs = std::filesystem;
+
+namespace {
+std::atomic<bool> g_depth_shutdown{ false };
+std::mutex g_active_proc_mutex;
+HANDLE g_active_depth_proc = nullptr;
+std::mutex g_depth_log_mutex;
+
+void set_active_depth_proc(HANDLE h) {
+    std::lock_guard<std::mutex> lock(g_active_proc_mutex);
+    g_active_depth_proc = h;
+}
+
+void terminate_active_depth_proc() {
+    std::lock_guard<std::mutex> lock(g_active_proc_mutex);
+    if (g_active_depth_proc && g_active_depth_proc != INVALID_HANDLE_VALUE) {
+        TerminateProcess(g_active_depth_proc, 1);
+    }
+}
+
+DWORD wait_proc_cancelable(HANDLE h_proc, DWORD timeout_ms) {
+    DWORD elapsed = 0;
+    constexpr DWORD kStep = 100;
+    while (elapsed < timeout_ms) {
+        DWORD wr = WaitForSingleObject(h_proc, kStep);
+        if (wr != WAIT_TIMEOUT) return wr;
+        if (g_depth_shutdown.load()) {
+            TerminateProcess(h_proc, 1);
+            WaitForSingleObject(h_proc, 2000);
+            return WAIT_OBJECT_0;
+        }
+        elapsed += kStep;
+    }
+    return WAIT_TIMEOUT;
+}
+} // namespace
 
 class DownloadCallback : public IBindStatusCallback {
 public:
@@ -93,7 +134,9 @@ static bool test_python_interpreter(const std::wstring &py_path) {
     if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
         return false;
     }
-    DWORD wait_res = WaitForSingleObject(pi.hProcess, 3500);
+    set_active_depth_proc(pi.hProcess);
+    DWORD wait_res = wait_proc_cancelable(pi.hProcess, 3500);
+    set_active_depth_proc(nullptr);
     DWORD code = 1;
     if (wait_res == WAIT_OBJECT_0) {
         GetExitCodeProcess(pi.hProcess, &code);
@@ -102,7 +145,7 @@ static bool test_python_interpreter(const std::wstring &py_path) {
     }
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
-    return (code == 0 && wait_res == WAIT_OBJECT_0);
+    return (code == 0 && wait_res == WAIT_OBJECT_0 && !g_depth_shutdown.load());
 }
 
 static bool download_file_dynamic(
@@ -177,8 +220,11 @@ static bool download_file_dynamic(
             if (code == 0 && final_sz >= min_acceptable) {
                 fs::rename(temp_file, dest_file, ec);
                 if (ec) {
-                    fs::copy_file(temp_file, dest_file, fs::copy_options::overwrite_existing, ec);
-                    fs::remove(temp_file, ec);
+                    ec.clear();
+                    bool copied = fs::copy_file(temp_file, dest_file, fs::copy_options::overwrite_existing, ec);
+                    std::error_code rm_ec;
+                    fs::remove(temp_file, rm_ec);
+                    if (!copied || ec) return false;
                 }
                 return true;
             }
@@ -200,8 +246,11 @@ static bool download_file_dynamic(
     if (SUCCEEDED(hr) && fs::exists(temp_file, ec) && fs::file_size(temp_file, ec) >= min_acc) {
         fs::rename(temp_file, dest_file, ec);
         if (ec) {
-            fs::copy_file(temp_file, dest_file, fs::copy_options::overwrite_existing, ec);
-            fs::remove(temp_file, ec);
+            ec.clear();
+            bool copied = fs::copy_file(temp_file, dest_file, fs::copy_options::overwrite_existing, ec);
+            std::error_code rm_ec;
+            fs::remove(temp_file, rm_ec);
+            if (!copied || ec) return false;
         }
         return true;
     }
@@ -217,6 +266,9 @@ DepthManager &DepthManager::get() {
 DepthManager::DepthManager() = default;
 
 DepthManager::~DepthManager() {
+    g_depth_shutdown.store(true);
+    m_downloading.store(false);
+    terminate_active_depth_proc();
     stop_lama_worker();
     if (m_worker.joinable()) {
         m_worker.join();
@@ -248,7 +300,15 @@ void DepthManager::log(int severity, const std::string &msg) {
 
         wchar_t exe_path[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0) {
+            std::lock_guard<std::mutex> file_lock(g_depth_log_mutex);
             fs::path log_file = fs::path(exe_path).parent_path() / "ShaderLabDepth.log";
+            std::error_code ec;
+            if (fs::exists(log_file, ec) && !ec && fs::file_size(log_file, ec) > 2ULL * 1024ULL * 1024ULL) {
+                fs::path rot_file = fs::path(exe_path).parent_path() / "ShaderLabDepth.log.1";
+                fs::remove(rot_file, ec);
+                ec.clear();
+                fs::rename(log_file, rot_file, ec);
+            }
             std::ofstream ofs(log_file, std::ios::out | std::ios::app);
             if (ofs.is_open()) {
                 ofs << line << "\n";
@@ -401,8 +461,11 @@ bool DepthManager::trigger_model_download(const std::string &encoder) {
     m_downloading = true;
     m_download_received = 0;
     m_download_total = 0;
-    m_download_status_text = "Connecting to download source...";
-    m_download_error.clear();
+    {
+        std::lock_guard<std::mutex> lock(m_status_mutex);
+        m_download_status_text = "Connecting to download source...";
+        m_download_error.clear();
+    }
 
     log(0, "Initiating dynamic model download for encoder: " + encoder);
 
@@ -646,12 +709,12 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
                     m_status_text = buf;
                 }
             },
-            nullptr
+            []() { return g_depth_shutdown.load(); }
         );
-        py_dl_cb->AddRef();
 
         bool dl_ok = false;
         for (const auto &u : py_urls) {
+            if (g_depth_shutdown.load()) break;
             fs::remove(zip_path, ec);
             HRESULT hr = URLDownloadToFileW(nullptr, u.c_str(), zip_path.wstring().c_str(), 0, py_dl_cb);
             if (SUCCEEDED(hr) && fs::exists(zip_path, ec) && fs::file_size(zip_path, ec) > 5000000) {
@@ -681,8 +744,10 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
         cmd_buf.push_back(L'\0');
 
         bool extracted = false;
-        if (CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            DWORD wait_res = WaitForSingleObject(pi.hProcess, 30000);
+        if (!g_depth_shutdown.load() && CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            set_active_depth_proc(pi.hProcess);
+            DWORD wait_res = wait_proc_cancelable(pi.hProcess, 30000);
+            set_active_depth_proc(nullptr);
             DWORD exit_code = 1;
             if (wait_res == WAIT_TIMEOUT) {
                 TerminateProcess(pi.hProcess, 1);
@@ -691,7 +756,7 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
             }
             CloseHandle(pi.hProcess);
             CloseHandle(pi.hThread);
-            extracted = (exit_code == 0 && wait_res == WAIT_OBJECT_0 && fs::exists(py_exe, ec));
+            extracted = (exit_code == 0 && wait_res == WAIT_OBJECT_0 && !g_depth_shutdown.load() && fs::exists(py_exe, ec));
         }
 
         fs::remove(zip_path, ec);
@@ -744,12 +809,12 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
                     m_status_text = buf;
                 }
             },
-            nullptr
+            []() { return g_depth_shutdown.load(); }
         );
-        pip_dl_cb->AddRef();
 
         bool get_pip_ok = false;
         for (const auto &u : pip_urls) {
+            if (g_depth_shutdown.load()) break;
             fs::remove(get_pip_path, ec);
             HRESULT hr = URLDownloadToFileW(nullptr, u.c_str(), get_pip_path.wstring().c_str(), 0, pip_dl_cb);
             if (SUCCEEDED(hr) && fs::exists(get_pip_path, ec) && fs::file_size(get_pip_path, ec) > 500000) {
@@ -759,7 +824,7 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
         }
         pip_dl_cb->Release();
 
-        if (get_pip_ok) {
+        if (get_pip_ok && !g_depth_shutdown.load()) {
             std::wstring pip_boot_cmd = L"\"" + py_exe.wstring() + L"\" \"" + get_pip_path.wstring() + L"\" --no-warn-script-location --no-setuptools --no-wheel";
             STARTUPINFOW pip_si = {};
             pip_si.cb = sizeof(pip_si);
@@ -771,10 +836,12 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
 
             bool pip_ok = false;
             if (CreateProcessW(nullptr, pip_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &pip_si, &pip_pi)) {
-                DWORD wait_res = WaitForSingleObject(pip_pi.hProcess, 60000);
+                set_active_depth_proc(pip_pi.hProcess);
+                DWORD wait_res = wait_proc_cancelable(pip_pi.hProcess, 60000);
+                set_active_depth_proc(nullptr);
                 if (wait_res == WAIT_TIMEOUT) {
                     TerminateProcess(pip_pi.hProcess, 1);
-                } else {
+                } else if (!g_depth_shutdown.load()) {
                     DWORD exit_code = 1;
                     if (GetExitCodeProcess(pip_pi.hProcess, &exit_code) && exit_code == 0) {
                         pip_ok = true;
@@ -804,13 +871,16 @@ bool DepthManager::provision_portable_python(std::wstring &out_py_exe) {
 }
 
 std::wstring DepthManager::find_python_executable() const {
-    std::lock_guard<std::mutex> lock(m_cache_mutex);
-    try {
+    {
+        std::lock_guard<std::mutex> lock(m_cache_mutex);
         std::error_code ec;
         if (!m_cached_python_path.empty() && fs::exists(m_cached_python_path, ec) && !ec) {
             return m_cached_python_path;
         }
+    }
 
+    std::wstring found_path;
+    try {
         auto is_valid_python = [](const fs::path &p) -> bool {
             std::error_code err;
             if (!fs::exists(p, err) || err) return false;
@@ -823,6 +893,7 @@ std::wstring DepthManager::find_python_executable() const {
         };
 
         auto is_candidate_working = [&](const fs::path &p) -> bool {
+            if (g_depth_shutdown.load()) return false;
             if (!is_valid_python(p)) return false;
             return test_python_interpreter(p.wstring());
         };
@@ -842,76 +913,84 @@ std::wstring DepthManager::find_python_executable() const {
                 };
                 for (const auto &p : local_candidates) {
                     if (is_candidate_working(p)) {
-                        m_cached_python_path = p.wstring();
-                        return m_cached_python_path;
+                        found_path = p.wstring();
+                        break;
                     }
                 }
-                if (!cur.has_parent_path() || cur == cur.parent_path()) break;
+                if (!found_path.empty() || !cur.has_parent_path() || cur == cur.parent_path()) break;
                 cur = cur.parent_path();
             }
+            if (!found_path.empty()) break;
         }
 
-        wchar_t out_path[MAX_PATH] = {};
-        if (SearchPathW(nullptr, L"python.exe", nullptr, MAX_PATH, out_path, nullptr) > 0) {
-            if (is_candidate_working(out_path)) {
-                m_cached_python_path = out_path;
-                return m_cached_python_path;
+        if (found_path.empty()) {
+            wchar_t out_path[MAX_PATH] = {};
+            if (SearchPathW(nullptr, L"python.exe", nullptr, MAX_PATH, out_path, nullptr) > 0) {
+                if (is_candidate_working(out_path)) {
+                    found_path = out_path;
+                }
             }
         }
 
-        const wchar_t *common_paths[] = {
-            L"C:\\Python314\\python.exe",
-            L"C:\\Python313\\python.exe",
-            L"C:\\Python312\\python.exe",
-            L"C:\\Python311\\python.exe",
-            L"C:\\Python310\\python.exe"
-        };
-        for (const auto *p : common_paths) {
-            if (is_candidate_working(p)) {
-                m_cached_python_path = p;
-                return m_cached_python_path;
+        if (found_path.empty()) {
+            const wchar_t *common_paths[] = {
+                L"C:\\Python314\\python.exe",
+                L"C:\\Python313\\python.exe",
+                L"C:\\Python312\\python.exe",
+                L"C:\\Python311\\python.exe",
+                L"C:\\Python310\\python.exe"
+            };
+            for (const auto *p : common_paths) {
+                if (is_candidate_working(p)) {
+                    found_path = p;
+                    break;
+                }
             }
         }
 
-        wchar_t local_app_data[MAX_PATH] = {};
-        if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH) > 0) {
-            fs::path p_root = fs::path(local_app_data) / "Programs" / "Python";
-            std::error_code root_ec;
-            if (fs::exists(p_root, root_ec) && !root_ec) {
-                fs::directory_iterator it(p_root, fs::directory_options::skip_permission_denied, root_ec);
-                fs::directory_iterator end_it;
-                while (!root_ec && it != end_it) {
-                    try {
-                        fs::path exe = it->path() / "python.exe";
-                        if (is_candidate_working(exe)) {
-                            m_cached_python_path = exe.wstring();
-                            return m_cached_python_path;
+        if (found_path.empty()) {
+            wchar_t local_app_data[MAX_PATH] = {};
+            if (GetEnvironmentVariableW(L"LOCALAPPDATA", local_app_data, MAX_PATH) > 0) {
+                fs::path p_root = fs::path(local_app_data) / "Programs" / "Python";
+                std::error_code root_ec;
+                if (fs::exists(p_root, root_ec) && !root_ec) {
+                    fs::directory_iterator it(p_root, fs::directory_options::skip_permission_denied, root_ec);
+                    fs::directory_iterator end_it;
+                    while (!root_ec && it != end_it && found_path.empty()) {
+                        try {
+                            fs::path exe = it->path() / "python.exe";
+                            if (is_candidate_working(exe)) {
+                                found_path = exe.wstring();
+                                break;
+                            }
+                        } catch (...) {
                         }
-                    } catch (...) {
+                        it.increment(root_ec);
                     }
-                    it.increment(root_ec);
                 }
             }
         }
 
         // check program files
-        wchar_t prog_files[MAX_PATH] = {};
-        if (GetEnvironmentVariableW(L"ProgramFiles", prog_files, MAX_PATH) > 0) {
-            fs::path p_pf = fs::path(prog_files) / "Python";
-            std::error_code pf_ec;
-            if (fs::exists(p_pf, pf_ec) && !pf_ec) {
-                fs::directory_iterator it(p_pf, fs::directory_options::skip_permission_denied, pf_ec);
-                fs::directory_iterator end_it;
-                while (!pf_ec && it != end_it) {
-                    try {
-                        fs::path exe = it->path() / "python.exe";
-                        if (is_candidate_working(exe)) {
-                            m_cached_python_path = exe.wstring();
-                            return m_cached_python_path;
+        if (found_path.empty()) {
+            wchar_t prog_files[MAX_PATH] = {};
+            if (GetEnvironmentVariableW(L"ProgramFiles", prog_files, MAX_PATH) > 0) {
+                fs::path p_pf = fs::path(prog_files) / "Python";
+                std::error_code pf_ec;
+                if (fs::exists(p_pf, pf_ec) && !pf_ec) {
+                    fs::directory_iterator it(p_pf, fs::directory_options::skip_permission_denied, pf_ec);
+                    fs::directory_iterator end_it;
+                    while (!pf_ec && it != end_it && found_path.empty()) {
+                        try {
+                            fs::path exe = it->path() / "python.exe";
+                            if (is_candidate_working(exe)) {
+                                found_path = exe.wstring();
+                                break;
+                            }
+                        } catch (...) {
                         }
-                    } catch (...) {
+                        it.increment(pf_ec);
                     }
-                    it.increment(pf_ec);
                 }
             }
         }
@@ -919,7 +998,8 @@ std::wstring DepthManager::find_python_executable() const {
         // catch all std::filesystem or other exceptions
     }
 
-    m_cached_python_path.clear();
+    std::lock_guard<std::mutex> lock(m_cache_mutex);
+    m_cached_python_path = found_path;
     return m_cached_python_path;
 }
 
@@ -1268,21 +1348,7 @@ bool DepthManager::trigger_depth_estimate(
                 }
             }
 
-            // fast-path: check if disk packages are present
-            if (!deps_ready && !local_site_p.empty() && fs::exists(local_site_p, py_ec)) {
-                bool has_torch = fs::exists(local_site_p / "torch", py_ec) && !py_ec;
-                bool has_cv2   = fs::exists(local_site_p / "cv2", py_ec) && !py_ec;
-                bool has_numpy = fs::exists(local_site_p / "numpy", py_ec) && !py_ec;
-                bool has_scipy = fs::exists(local_site_p / "scipy", py_ec) && !py_ec;
-
-                if (has_torch && has_cv2 && has_numpy && has_scipy) {
-                    deps_ready = true;
-                    m_deps_verified = true;
-                    log(0, "Verified local model dependencies in " + wide_to_utf8(local_site_p.wstring().c_str()) + " (torch, cv2, numpy, scipy present)");
-                }
-            }
-
-            if (!deps_ready) {
+            if (!deps_ready && !g_depth_shutdown.load()) {
                 std::wstring local_site_w = local_site_p.empty() ? L"" : fs::absolute(local_site_p).wstring();
                 std::wstring check_cmd = L"\"" + py_exe + L"\" -c \"import sys; "
                     + (local_site_w.empty() ? L"" : (L"sys.path.insert(0, r'" + local_site_w + L"'); "))
@@ -1297,8 +1363,10 @@ bool DepthManager::trigger_depth_estimate(
                 check_buf.push_back(L'\0');
 
                 if (CreateProcessW(nullptr, check_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &check_si, &check_pi)) {
-                    DWORD wait_res = WaitForSingleObject(check_pi.hProcess, 45000);
-                    if (wait_res == WAIT_OBJECT_0) {
+                    set_active_depth_proc(check_pi.hProcess);
+                    DWORD wait_res = wait_proc_cancelable(check_pi.hProcess, 45000);
+                    set_active_depth_proc(nullptr);
+                    if (wait_res == WAIT_OBJECT_0 && !g_depth_shutdown.load()) {
                         DWORD code = 1;
                         GetExitCodeProcess(check_pi.hProcess, &code);
                         if (code == 0) {
@@ -1314,7 +1382,7 @@ bool DepthManager::trigger_depth_estimate(
                     CloseHandle(check_pi.hThread);
                 }
 
-                if (!deps_ready) {
+                if (!deps_ready && !g_depth_shutdown.load()) {
                     if (local_site_w.empty()) {
                         fs::path base_dest = fs::path(py_exe).parent_path() / "tools" / "depth_anything_v2" / "site-packages";
                         fs::create_directories(base_dest, py_ec);
@@ -1336,18 +1404,20 @@ bool DepthManager::trigger_depth_estimate(
                     pip_buf.push_back(L'\0');
 
                     if (CreateProcessW(nullptr, pip_buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &pip_si, &pip_pi)) {
-                        DWORD wait_res = WaitForSingleObject(pip_pi.hProcess, 120000);
+                        set_active_depth_proc(pip_pi.hProcess);
+                        DWORD wait_res = wait_proc_cancelable(pip_pi.hProcess, 120000);
+                        set_active_depth_proc(nullptr);
                         DWORD pip_exit = 1;
                         if (wait_res == WAIT_TIMEOUT) {
                             TerminateProcess(pip_pi.hProcess, 1);
                             log(2, "Local pip dependency install timed out after 120s");
-                        } else {
+                        } else if (!g_depth_shutdown.load()) {
                             GetExitCodeProcess(pip_pi.hProcess, &pip_exit);
                         }
                         CloseHandle(pip_pi.hProcess);
                         CloseHandle(pip_pi.hThread);
 
-                        if (pip_exit == 0 && wait_res == WAIT_OBJECT_0) {
+                        if (pip_exit == 0 && wait_res == WAIT_OBJECT_0 && !g_depth_shutdown.load()) {
                             deps_ready = true;
                             m_deps_verified = true;
                             log(3, "Dependencies installed locally successfully via pip!");
@@ -1411,6 +1481,14 @@ bool DepthManager::trigger_depth_estimate(
             std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
             cmd_buf.push_back(L'\0');
 
+            if (g_depth_shutdown.load()) {
+                CloseHandle(hWritePipe);
+                CloseHandle(hReadPipe);
+                if (hNullInput != INVALID_HANDLE_VALUE) CloseHandle(hNullInput);
+                m_processing = false;
+                return;
+            }
+
             BOOL created = CreateProcessW(
                 nullptr,
                 cmd_buf.data(),
@@ -1436,15 +1514,21 @@ bool DepthManager::trigger_depth_estimate(
                 return;
             }
 
+            set_active_depth_proc(pi.hProcess);
+
             // stream stdout/stderr
             char pipe_buf[512];
             DWORD bytes_read = 0;
             std::string line_accum;
             std::string proc_output;
+            constexpr size_t kMaxProcOutput = 65536;
 
-            while (ReadFile(hReadPipe, pipe_buf, sizeof(pipe_buf) - 1, &bytes_read, nullptr) && bytes_read > 0) {
+            while (!g_depth_shutdown.load() && ReadFile(hReadPipe, pipe_buf, sizeof(pipe_buf) - 1, &bytes_read, nullptr) && bytes_read > 0) {
                 pipe_buf[bytes_read] = '\0';
                 proc_output += pipe_buf;
+                if (proc_output.size() > kMaxProcOutput) {
+                    proc_output.erase(0, proc_output.size() - (kMaxProcOutput / 2));
+                }
                 for (DWORD i = 0; i < bytes_read; ++i) {
                     char c = pipe_buf[i];
                     if (c == '\n' || c == '\r') {
@@ -1475,12 +1559,16 @@ bool DepthManager::trigger_depth_estimate(
             }
 
             CloseHandle(hReadPipe);
-            if (WaitForSingleObject(pi.hProcess, 120000) == WAIT_TIMEOUT) { // 2 minute timeout
+            if (g_depth_shutdown.load()) {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+            } else if (wait_proc_cancelable(pi.hProcess, 120000) == WAIT_TIMEOUT) { // 2 minute timeout
                 log(2, "Python depth inference timed out after 120s; terminating process");
                 TerminateProcess(pi.hProcess, 1);
                 WaitForSingleObject(pi.hProcess, 3000);
             }
 
+            set_active_depth_proc(nullptr);
             DWORD exit_code = 1;
             GetExitCodeProcess(pi.hProcess, &exit_code);
             CloseHandle(pi.hProcess);
@@ -1596,10 +1684,20 @@ bool DepthManager::remove_depth(const std::wstring &base_image_path, std::string
     if (ext == ".png") {
         std::ifstream in_f(base_p, std::ios::binary | std::ios::ate);
         if (in_f.is_open()) {
-            size_t size = in_f.tellg();
+            std::streamoff raw_sz = in_f.tellg();
+            if (raw_sz <= 0 || static_cast<uint64_t>(raw_sz) > 512ULL * 1024ULL * 1024ULL) {
+                in_f.close();
+                out_error = "Invalid or oversized PNG file";
+                return false;
+            }
+            size_t size = static_cast<size_t>(raw_sz);
             in_f.seekg(0, std::ios::beg);
             std::vector<uint8_t> buffer(size);
-            in_f.read(reinterpret_cast<char *>(buffer.data()), size);
+            if (!in_f.read(reinterpret_cast<char *>(buffer.data()), raw_sz)) {
+                in_f.close();
+                out_error = "Failed to read PNG file";
+                return false;
+            }
             in_f.close();
 
             if (buffer.size() > 8 && buffer[0] == 0x89 && buffer[1] == 'P' && buffer[2] == 'N' && buffer[3] == 'G') {
@@ -1609,19 +1707,22 @@ bool DepthManager::remove_depth(const std::wstring &base_image_path, std::string
                 bool had_chunk = false;
 
                 while (offset + 8 <= buffer.size()) {
-                    uint32_t len = (buffer[offset] << 24) | (buffer[offset + 1] << 16) | (buffer[offset + 2] << 8) | buffer[offset + 3];
+                    uint64_t len = (static_cast<uint64_t>(buffer[offset]) << 24) |
+                                   (static_cast<uint64_t>(buffer[offset + 1]) << 16) |
+                                   (static_cast<uint64_t>(buffer[offset + 2]) << 8) |
+                                   static_cast<uint64_t>(buffer[offset + 3]);
                     std::string chunk_type(reinterpret_cast<char *>(buffer.data() + offset + 4), 4);
-                    size_t total_chunk_len = 8 + len + 4; // len + type + data + crc
+                    uint64_t total_chunk_len = 8ULL + len + 4ULL; // len + type + data + crc
 
-                    if (offset + total_chunk_len > buffer.size()) break;
+                    if (total_chunk_len > buffer.size() - offset) break;
 
                     if (chunk_type == "slDp") {
                         had_chunk = true;
                     } else {
-                        stripped.insert(stripped.end(), buffer.begin() + offset, buffer.begin() + offset + total_chunk_len);
+                        stripped.insert(stripped.end(), buffer.begin() + offset, buffer.begin() + offset + static_cast<size_t>(total_chunk_len));
                     }
 
-                    offset += total_chunk_len;
+                    offset += static_cast<size_t>(total_chunk_len);
                     if (chunk_type == "IEND") break;
                 }
 
@@ -1641,8 +1742,15 @@ bool DepthManager::remove_depth(const std::wstring &base_image_path, std::string
                         std::error_code ec;
                         fs::rename(tmp_p, base_p, ec);
                         if (ec) {
-                            fs::copy_file(tmp_p, base_p, fs::copy_options::overwrite_existing, ec);
-                            fs::remove(tmp_p, ec);
+                            ec.clear();
+                            bool copied = fs::copy_file(tmp_p, base_p, fs::copy_options::overwrite_existing, ec);
+                            std::error_code rm_ec;
+                            fs::remove(tmp_p, rm_ec);
+                            if (!copied || ec) {
+                                out_error = "Failed to replace PNG after stripping slDp chunk";
+                                log(2, out_error);
+                                return false;
+                            }
                         }
                         removed_any = true;
                     } else {
@@ -1697,23 +1805,26 @@ bool DepthManager::export_depth(
     if (!found) {
         std::ifstream in_f(base_p, std::ios::binary | std::ios::ate);
         if (in_f.is_open()) {
-            size_t size = in_f.tellg();
-            in_f.seekg(0, std::ios::beg);
-            std::vector<uint8_t> buffer(size);
-            in_f.read(reinterpret_cast<char *>(buffer.data()), size);
-            in_f.close();
-
-            DepthMapHeader c_hdr = {};
-            if (depth_chunk::extract_sldp(buffer.data(), buffer.size(), c_hdr, linear_floats, out_error)) {
-                dw = c_hdr.width;
-                dh = c_hdr.height;
-                far_plane = c_hdr.far_plane;
-                found = true;
+            std::streamoff raw_sz = in_f.tellg();
+            if (raw_sz > 0 && static_cast<uint64_t>(raw_sz) <= 512ULL * 1024ULL * 1024ULL) {
+                size_t size = static_cast<size_t>(raw_sz);
+                in_f.seekg(0, std::ios::beg);
+                std::vector<uint8_t> buffer(size);
+                if (in_f.read(reinterpret_cast<char *>(buffer.data()), raw_sz)) {
+                    DepthMapHeader c_hdr = {};
+                    if (depth_chunk::extract_sldp(buffer.data(), buffer.size(), c_hdr, linear_floats, out_error)) {
+                        dw = c_hdr.width;
+                        dh = c_hdr.height;
+                        far_plane = c_hdr.far_plane;
+                        found = true;
+                    }
+                }
             }
+            in_f.close();
         }
     }
 
-    if (!found || dw == 0 || dh == 0 || linear_floats.size() != dw * dh) {
+    if (!found || dw == 0 || dh == 0 || linear_floats.size() != static_cast<uint64_t>(dw) * static_cast<uint64_t>(dh)) {
         out_error = "No depth map found in active image to export";
         return false;
     }

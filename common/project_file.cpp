@@ -217,7 +217,7 @@ static std::string build_manifest_json(
     ss.precision(9);
     ss << "{\n";
     ss << "  \"format_version\": \"" << format_version << "\",\n";
-    ss << "  \"app_version\": \"v0.05\",\n";
+    ss << "  \"app_version\": \"v0.06\",\n";
     ss << "  \"timestamp\": " << now_ms << ",\n";
     ss << "  \"original_image_name\": \"" << json_escape_str(orig_img_name) << "\",\n";
     ss << "  \"image_width\": " << canvas_width << ",\n";

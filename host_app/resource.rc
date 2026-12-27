@@ -7,8 +7,8 @@ IDC_CURSOR_GRIP CURSOR "cursor_grip.cur"
 
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,2,2,0
-PRODUCTVERSION  1,2,2,0
+FILEVERSION     0,0,6,0
+PRODUCTVERSION  0,0,6,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -21,12 +21,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "NotRaySt\0"
             VALUE "FileDescription",  "ShaderLab by NotRaySt\0"
-            VALUE "FileVersion",      "1.2.2.0\0"
+            VALUE "FileVersion",      "0.0.6.0\0"
             VALUE "InternalName",     "ShaderLab.exe\0"
             VALUE "LegalCopyright",   "NotRaySt (https://x.com/NotRay_st)\0"
             VALUE "OriginalFilename", "ShaderLab.exe\0"
             VALUE "ProductName",      "ShaderLab\0"
-            VALUE "ProductVersion",   "1.2.2.0\0"
+            VALUE "ProductVersion",   "0.0.6.0\0"
             VALUE "Comments",         "Developer: NotRaySt (https://x.com/NotRay_st)\0"
         END
     END

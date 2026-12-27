@@ -57,6 +57,7 @@ void render_tab_bar(GuiManager &gui, float x_offset, float top_offset, float wid
                 }
 
                 ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
                 ImGui::TextUnformatted(title_u8.c_str());
                 if (tab.width > 0 && tab.height > 0) {
                     ImGui::TextDisabled("Dimensions: %ux%u", tab.width, tab.height);
@@ -68,6 +69,7 @@ void render_tab_bar(GuiManager &gui, float x_offset, float top_offset, float wid
                     std::string p_u8 = to_utf8(tab.file_path);
                     ImGui::TextDisabled("Path: %s", p_u8.c_str());
                 }
+                ImGui::PopTextWrapPos();
                 ImGui::EndTooltip();
             }
 

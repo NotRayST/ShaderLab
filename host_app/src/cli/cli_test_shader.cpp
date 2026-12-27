@@ -36,6 +36,35 @@ int CliTestShader::execute(const CliOptions &opts) {
     std::string filename = shader_abs.filename().string();
     fs::path extra_shader_dir = shader_abs.parent_path();
 
+    {
+        wchar_t exe_path_buf[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exe_path_buf, MAX_PATH);
+        fs::path exe_dir = fs::path(exe_path_buf).parent_path();
+        std::error_code ec;
+        if (!fs::exists(exe_dir / L"dxgi.dll", ec) || !fs::exists(exe_dir / L"ShaderLab.addon", ec)) {
+            const char *msg = "ReShade runtime (dxgi.dll / ShaderLab.addon) not found next to ShaderLab.exe; 'test-shader' requires ReShade.";
+            if (opts.json_output) {
+                std::cout << "{\n"
+                          << "  \"shader\": \"" << json_escape(shader_u8) << "\",\n"
+                          << "  \"compiled\": false,\n"
+                          << "  \"error_count\": 1,\n"
+                          << "  \"warning_count\": 0,\n"
+                          << "  \"errors\": [{\n"
+                          << "    \"file\": \"" << json_escape(shader_u8) << "\",\n"
+                          << "    \"line\": 0,\n"
+                          << "    \"column\": 0,\n"
+                          << "    \"severity\": \"error\",\n"
+                          << "    \"code\": \"RESHADE_MISSING\",\n"
+                          << "    \"message\": \"" << json_escape(msg) << "\"\n"
+                          << "  }]\n"
+                          << "}\n";
+            } else {
+                std::cerr << "Error: " << msg << "\n";
+            }
+            return 1;
+        }
+    }
+
     if (!opts.quiet && !opts.json_output) {
         std::cout << "========================================\n"
                   << "  ShaderLab ReShade FX Compiler Validator\n"

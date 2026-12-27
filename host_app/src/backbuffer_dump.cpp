@@ -2,15 +2,46 @@
 #include "image_loader.h"
 #include "project_lifecycle_ops.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <fstream>
 #include <iostream>
 #include <vector>
 #include <filesystem>
 
 #include "../../common/fast_png_zlib.h"
 #include "../../common/project_file.h"
+#define STBIW_WINDOWS_UTF8
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../../third_party/stb/stb_image_write.h"
+
+namespace {
+
+bool is_supported_4bpp_format(DXGI_FORMAT fmt) {
+    return fmt == DXGI_FORMAT_R8G8B8A8_UNORM ||
+           fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM ||
+           fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           fmt == DXGI_FORMAT_B8G8R8X8_UNORM ||
+           fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+}
+
+void dump_stream_write_cb(void *context, void *data, int size) {
+    if (!context || !data || size <= 0) return;
+    auto *out = static_cast<std::ofstream *>(context);
+    out->write(reinterpret_cast<const char *>(data), size);
+}
+
+std::filesystem::path make_dump_tmp_path(const std::filesystem::path &target) {
+    static std::atomic<uint64_t> s_tmp_seq{0};
+    std::filesystem::path tmp_p = target;
+    tmp_p += L"." + std::to_wstring(GetCurrentProcessId()) +
+             L"." + std::to_wstring(s_tmp_seq.fetch_add(1, std::memory_order_relaxed)) +
+             L".export.tmp";
+    return tmp_p;
+}
+
+} // namespace
 
 static std::string wide_to_utf8(const std::wstring &wstr) {
     if (wstr.empty()) return {};
@@ -28,50 +59,76 @@ static bool write_mapped_rgba_to_file(const uint8_t *src_bytes, UINT row_pitch, 
     }
 
     std::filesystem::path p(output_path);
+    std::error_code ec;
     if (p.has_parent_path()) {
-        std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
     }
 
-    std::string out_utf8 = wide_to_utf8(output_path);
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
 
-    std::vector<uint8_t> packed(static_cast<size_t>(width) * height * 4);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t *row_src = src_bytes + (static_cast<size_t>(y) * row_pitch);
-        uint8_t *row_dst = packed.data() + (static_cast<size_t>(y) * width * 4);
-        for (uint32_t x = 0; x < width; ++x) {
-            uint8_t c0 = row_src[x * 4 + 0];
-            uint8_t c1 = row_src[x * 4 + 1];
-            uint8_t c2 = row_src[x * 4 + 2];
-            uint8_t c3 = row_src[x * 4 + 3];
-            row_dst[x * 4 + 0] = is_bgra ? c2 : c0;
-            row_dst[x * 4 + 1] = c1;
-            row_dst[x * 4 + 2] = is_bgra ? c0 : c2;
-            row_dst[x * 4 + 3] = preserve_alpha ? c3 : 255;
+    const uint32_t tight_stride = width * 4u;
+    const bool zero_copy = (!is_bgra && preserve_alpha && row_pitch == tight_stride);
+
+    std::vector<uint8_t> packed;
+    const uint8_t *pixels = src_bytes;
+    if (!zero_copy) {
+        packed.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint8_t *row_src = src_bytes + (static_cast<size_t>(y) * row_pitch);
+            uint8_t *row_dst = packed.data() + (static_cast<size_t>(y) * tight_stride);
+            for (uint32_t x = 0; x < width; ++x) {
+                uint8_t c0 = row_src[x * 4 + 0];
+                uint8_t c1 = row_src[x * 4 + 1];
+                uint8_t c2 = row_src[x * 4 + 2];
+                uint8_t c3 = row_src[x * 4 + 3];
+                row_dst[x * 4 + 0] = is_bgra ? c2 : c0;
+                row_dst[x * 4 + 1] = c1;
+                row_dst[x * 4 + 2] = is_bgra ? c0 : c2;
+                row_dst[x * 4 + 3] = preserve_alpha ? c3 : 255;
+            }
         }
+        pixels = packed.data();
+    }
+
+    const std::filesystem::path tmp_p = make_dump_tmp_path(p);
+    std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        return false;
     }
 
     int ok = 0;
     if (ext == ".jpg" || ext == ".jpeg") {
-        ok = stbi_write_jpg(out_utf8.c_str(), static_cast<int>(width), static_cast<int>(height), 4, packed.data(), 95);
+        ok = stbi_write_jpg_to_func(dump_stream_write_cb, &out, static_cast<int>(width), static_cast<int>(height), 4, pixels, 95);
     } else if (ext == ".tga") {
-        ok = stbi_write_tga(out_utf8.c_str(), static_cast<int>(width), static_cast<int>(height), 4, packed.data());
+        ok = stbi_write_tga_to_func(dump_stream_write_cb, &out, static_cast<int>(width), static_cast<int>(height), 4, pixels);
     } else if (ext == ".bmp") {
-        ok = stbi_write_bmp(out_utf8.c_str(), static_cast<int>(width), static_cast<int>(height), 4, packed.data());
+        ok = stbi_write_bmp_to_func(dump_stream_write_cb, &out, static_cast<int>(width), static_cast<int>(height), 4, pixels);
     } else {
-        stbi_write_force_png_filter = 0;
-        ok = stbi_write_png(
-            out_utf8.c_str(),
+        stbi_write_force_png_filter = 1;
+        ok = stbi_write_png_to_func(
+            dump_stream_write_cb,
+            &out,
             static_cast<int>(width),
             static_cast<int>(height),
             4,
-            packed.data(),
-            static_cast<int>(width * 4)
+            pixels,
+            static_cast<int>(tight_stride)
         );
     }
-    return (ok != 0);
+
+    out.flush();
+    const bool good = (ok != 0) && out.good();
+    out.close();
+    if (!good) {
+        std::filesystem::remove(tmp_p, ec);
+        return false;
+    }
+    if (!MoveFileExW(tmp_p.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp_p, ec);
+        return false;
+    }
+    return true;
 }
 
 bool BackbufferDump::save_rgba_to_file(uint32_t width, uint32_t height, const uint8_t *rgba_bytes, const wchar_t *output_path, bool preserve_alpha) {
@@ -111,7 +168,7 @@ bool BackbufferDump::save_texture_to_file(ID3D11Device *device, ID3D11DeviceCont
 
     D3D11_TEXTURE2D_DESC src_desc = {};
     src_tex->GetDesc(&src_desc);
-    if (src_desc.Width == 0 || src_desc.Height == 0) {
+    if (src_desc.Width == 0 || src_desc.Height == 0 || !is_supported_4bpp_format(src_desc.Format)) {
         return false;
     }
 
@@ -166,6 +223,9 @@ bool BackbufferDump::capture_to_file(GfxDevice &gfx, const wchar_t *output_path,
 
     D3D11_TEXTURE2D_DESC bb_desc = {};
     back_buffer->GetDesc(&bb_desc);
+    if (!is_supported_4bpp_format(bb_desc.Format)) {
+        return false;
+    }
     uint32_t copy_w = (std::min)(width, bb_desc.Width);
     uint32_t copy_h = (std::min)(height, bb_desc.Height);
     if (copy_w == 0 || copy_h == 0) {

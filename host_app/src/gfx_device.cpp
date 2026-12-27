@@ -184,6 +184,9 @@ void GfxDevice::shutdown() {
     m_depth_canvas_srv.Reset();
     m_depth_canvas_rtv.Reset();
     m_depth_canvas_tex.Reset();
+    m_before_canvas_srv.Reset();
+    m_before_canvas_rtv.Reset();
+    m_before_canvas_tex.Reset();
     m_rtv.Reset();
     m_swap_chain.Reset();
     m_context.Reset();
@@ -375,14 +378,6 @@ bool GfxDevice::create_rtv() {
     hr = m_device->CreateRenderTargetView(back_buffer.Get(), nullptr, &m_rtv);
     if (FAILED(hr)) return false;
 
-    if (!create_depth_canvas(m_render_width, m_render_height)) {
-        std::wcerr << L"[GfxDevice] Warning: Failed to create depth canvas\n";
-    }
-
-    if (!create_before_canvas(m_render_width, m_render_height)) {
-        std::wcerr << L"[GfxDevice] Warning: Failed to create before canvas\n";
-    }
-
     set_render_target();
     return true;
 }
@@ -415,7 +410,10 @@ bool GfxDevice::create_depth_canvas(uint32_t width, uint32_t height) {
     rtv_desc.Texture2D.MipSlice = 0;
 
     hr = m_device->CreateRenderTargetView(m_depth_canvas_tex.Get(), &rtv_desc, &m_depth_canvas_rtv);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        m_depth_canvas_tex.Reset();
+        return false;
+    }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
     srv_desc.Format = DXGI_FORMAT_R32_FLOAT;
@@ -424,7 +422,11 @@ bool GfxDevice::create_depth_canvas(uint32_t width, uint32_t height) {
     srv_desc.Texture2D.MipLevels = 1;
 
     hr = m_device->CreateShaderResourceView(m_depth_canvas_tex.Get(), &srv_desc, &m_depth_canvas_srv);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        m_depth_canvas_rtv.Reset();
+        m_depth_canvas_tex.Reset();
+        return false;
+    }
 
     clear_depth_canvas(1.0f);
     return true;
@@ -458,7 +460,10 @@ bool GfxDevice::create_before_canvas(uint32_t width, uint32_t height) {
     rtv_desc.Texture2D.MipSlice = 0;
 
     hr = m_device->CreateRenderTargetView(m_before_canvas_tex.Get(), &rtv_desc, &m_before_canvas_rtv);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        m_before_canvas_tex.Reset();
+        return false;
+    }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
     srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -467,7 +472,11 @@ bool GfxDevice::create_before_canvas(uint32_t width, uint32_t height) {
     srv_desc.Texture2D.MipLevels = 1;
 
     hr = m_device->CreateShaderResourceView(m_before_canvas_tex.Get(), &srv_desc, &m_before_canvas_srv);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) {
+        m_before_canvas_rtv.Reset();
+        m_before_canvas_tex.Reset();
+        return false;
+    }
 
     float color[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
     clear_before_canvas(color);
@@ -475,16 +484,13 @@ bool GfxDevice::create_before_canvas(uint32_t width, uint32_t height) {
 }
 
 bool GfxDevice::resize_buffers(uint32_t width, uint32_t height) {
-    if (width == 0 || height == 0) return false;
+    if (!m_swap_chain || !m_device || width == 0 || height == 0) return false;
     uint32_t target_w = (std::max)(width, 64u);
     uint32_t target_h = (std::max)(height, 64u);
 
     if (m_render_width == target_w && m_render_height == target_h && m_rtv) {
         return true;
     }
-
-    m_render_width = target_w;
-    m_render_height = target_h;
 
     if (m_context) {
         m_context->ClearState();
@@ -501,9 +507,27 @@ bool GfxDevice::resize_buffers(uint32_t width, uint32_t height) {
     HRESULT hr = m_swap_chain->ResizeBuffers(0, target_w, target_h, DXGI_FORMAT_UNKNOWN, 0);
     if (FAILED(hr)) {
         std::wcerr << L"[GfxDevice] ResizeBuffers failed with hr=0x" << std::hex << hr << L"\n";
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            HRESULT reason = m_device->GetDeviceRemovedReason();
+            m_device_removed_reason = reason;
+            m_device_lost = true;
+            host_log::error("GfxDevice", "DXGI device lost on ResizeBuffers (" + hr_hex(hr) + "), removed reason=" + hr_hex(reason));
+            return false;
+        }
+        // recover RTV at existing backbuffer dims so rendering isn't left with null RTV
+        ComPtr<ID3D11Texture2D> back_buffer;
+        if (SUCCEEDED(m_swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer))) && back_buffer) {
+            D3D11_TEXTURE2D_DESC bb_desc = {};
+            back_buffer->GetDesc(&bb_desc);
+            m_render_width = bb_desc.Width;
+            m_render_height = bb_desc.Height;
+            create_rtv();
+        }
         return false;
     }
 
+    m_render_width = target_w;
+    m_render_height = target_h;
     return create_rtv();
 }
 
@@ -599,7 +623,8 @@ void GfxDevice::set_render_target() {
 }
 
 void GfxDevice::set_depth_render_target() {
-    if (!m_context || !m_depth_canvas_rtv) return;
+    if (!m_context) return;
+    if (!m_depth_canvas_rtv && !create_depth_canvas(m_render_width, m_render_height)) return;
 
     ID3D11RenderTargetView *rtvs[] = { m_depth_canvas_rtv.Get() };
     m_context->OMSetRenderTargets(1, rtvs, nullptr);
@@ -664,7 +689,8 @@ void GfxDevice::clear(const float color[4]) {
 }
 
 void GfxDevice::set_before_render_target() {
-    if (!m_context || !m_before_canvas_rtv) return;
+    if (!m_context) return;
+    if (!m_before_canvas_rtv && !create_before_canvas(m_render_width, m_render_height)) return;
 
     ID3D11RenderTargetView *rtvs[] = { m_before_canvas_rtv.Get() };
     m_context->OMSetRenderTargets(1, rtvs, nullptr);
@@ -750,7 +776,8 @@ void GfxDevice::clear_input_hooks() {
 }
 
 bool GfxDevice::dispatch_input_hook(UINT msg, WPARAM wParam, LPARAM lParam) {
-    for (const auto &entry : m_input_hooks) {
+    auto hooks = m_input_hooks;
+    for (const auto &entry : hooks) {
         if (entry.hook && entry.hook(entry.user_data, msg, wParam, lParam)) {
             return true;
         }
