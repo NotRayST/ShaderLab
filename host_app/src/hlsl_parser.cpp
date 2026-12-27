@@ -4097,45 +4097,52 @@ bool CompiledEffectRuntime::ensure_custom_rts(ID3D11Device *device, uint32_t mai
                         std::vector<unsigned char> bytes(static_cast<size_t>(sz));
                         if (in.read(reinterpret_cast<char *>(bytes.data()), sz)) {
                             int w = 0, h = 0, comp = 0;
-                            unsigned char *rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
-                            if (rgba && w > 0 && h > 0) {
-                                D3D11_TEXTURE2D_DESC td{};
-                                td.Width = static_cast<UINT>(w);
-                                td.Height = static_cast<UINT>(h);
-                                td.MipLevels = 1;
-                                td.ArraySize = 1;
-                                td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                                td.SampleDesc.Count = 1;
-                                td.Usage = D3D11_USAGE_IMMUTABLE;
-                                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                            if (stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp) &&
+                                w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                                unsigned char *rgba = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
+                                if (rgba && w > 0 && h > 0) {
+                                    D3D11_TEXTURE2D_DESC td{};
+                                    td.Width = static_cast<UINT>(w);
+                                    td.Height = static_cast<UINT>(h);
+                                    td.MipLevels = 1;
+                                    td.ArraySize = 1;
+                                    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                                    td.SampleDesc.Count = 1;
+                                    td.Usage = D3D11_USAGE_IMMUTABLE;
+                                    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
 
-                                D3D11_SUBRESOURCE_DATA init{};
-                                init.pSysMem = rgba;
-                                init.SysMemPitch = static_cast<UINT>(w) * 4u;
+                                    D3D11_SUBRESOURCE_DATA init{};
+                                    init.pSysMem = rgba;
+                                    init.SysMemPitch = static_cast<UINT>(w) * 4u;
 
-                                rt.texture.Reset();
-                                rt.rtv.Reset();
-                                rt.srv.Reset();
-                                if (SUCCEEDED(device->CreateTexture2D(&td, &init, &rt.texture)) && rt.texture) {
-                                    device->CreateShaderResourceView(rt.texture.Get(), nullptr, &rt.srv);
-                                    rt.cur_width = static_cast<uint32_t>(w);
-                                    rt.cur_height = static_cast<uint32_t>(h);
-                                    rt.is_static_texture = true;
+                                    rt.texture.Reset();
+                                    rt.rtv.Reset();
+                                    rt.srv.Reset();
+                                    if (SUCCEEDED(device->CreateTexture2D(&td, &init, &rt.texture)) && rt.texture) {
+                                        device->CreateShaderResourceView(rt.texture.Get(), nullptr, &rt.srv);
+                                        rt.cur_width = static_cast<uint32_t>(w);
+                                        rt.cur_height = static_cast<uint32_t>(h);
+                                        rt.is_static_texture = true;
+                                    }
                                 }
+                                if (rgba) stbi_image_free(rgba);
+                                if (rt.srv) continue;
                             }
-                            if (rgba) stbi_image_free(rgba);
-                            if (rt.srv) continue;
                         }
                     }
                 }
             }
         }
+        const double w_scale = std::isfinite(rt.spec.width_scale) ? static_cast<double>(rt.spec.width_scale) : 1.0;
+        const double h_scale = std::isfinite(rt.spec.height_scale) ? static_cast<double>(rt.spec.height_scale) : 1.0;
         uint32_t target_w = rt.spec.explicit_width > 0
             ? rt.spec.explicit_width
-            : std::max(1u, static_cast<uint32_t>(std::llround(main_w * rt.spec.width_scale)));
+            : static_cast<uint32_t>(std::clamp(std::llround(static_cast<double>(main_w) * w_scale), 1LL, 16384LL));
         uint32_t target_h = rt.spec.explicit_height > 0
             ? rt.spec.explicit_height
-            : std::max(1u, static_cast<uint32_t>(std::llround(main_h * rt.spec.height_scale)));
+            : static_cast<uint32_t>(std::clamp(std::llround(static_cast<double>(main_h) * h_scale), 1LL, 16384LL));
+        target_w = std::clamp(target_w, 1u, 16384u);
+        target_h = std::clamp(target_h, 1u, 16384u);
 
         if (rt.spec.is_3d) {
             uint32_t target_d = std::max(1u, rt.spec.explicit_depth);

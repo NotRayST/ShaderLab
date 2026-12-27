@@ -1,9 +1,12 @@
 #include "layer_system.h"
+#include "effect_pipeline.h"
 #include <stb_image.h>
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 
@@ -161,15 +164,31 @@ float4 layer_blend_ps(VSOutput input) : SV_Target {
 }
 )";
 
-bool read_file_bytes(const std::wstring &path, std::vector<uint8_t> &out_bytes) {
+std::filesystem::path utf8_to_path(const std::string &utf8) {
+    if (utf8.empty()) return {};
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    if (wlen <= 1) return {};
+    std::wstring wide(static_cast<size_t>(wlen - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, wide.data(), wlen);
+    return std::filesystem::path(std::move(wide));
+}
+
+bool read_file_bytes(const std::wstring &path, std::vector<uint8_t> &out_bytes, std::wstring *out_error = nullptr) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
+        if (out_error) *out_error = L"Failed to open image file.";
         return false;
     }
 
     LARGE_INTEGER file_size = {};
-    if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0 || file_size.QuadPart > 512LL * 1024LL * 1024LL) {
+    if (!GetFileSizeEx(file, &file_size) || file_size.QuadPart <= 0) {
         CloseHandle(file);
+        if (out_error) *out_error = L"Failed to read image file size.";
+        return false;
+    }
+    if (file_size.QuadPart > 512LL * 1024LL * 1024LL) {
+        CloseHandle(file);
+        if (out_error) *out_error = L"Image file exceeds 512 MB limit.";
         return false;
     }
 
@@ -179,6 +198,7 @@ bool read_file_bytes(const std::wstring &path, std::vector<uint8_t> &out_bytes) 
     CloseHandle(file);
     if (!ok || bytes_read != out_bytes.size()) {
         out_bytes.clear();
+        if (out_error) *out_error = L"Failed to read image file data.";
         return false;
     }
     return true;
@@ -398,12 +418,25 @@ int LayerStack::add_layer_from_rgba(
 
 int LayerStack::import_image_layer(const std::wstring &file_path, ID3D11Device *device, std::wstring *out_error) {
     std::vector<uint8_t> bytes;
-    if (!read_file_bytes(file_path, bytes)) {
-        if (out_error) *out_error = L"Failed to open image file.";
+    if (!read_file_bytes(file_path, bytes, out_error)) {
+        if (out_error && out_error->empty()) *out_error = L"Failed to open image file.";
+        return -1;
+    }
+    if (bytes.size() > static_cast<size_t>(INT_MAX)) {
+        if (out_error) *out_error = L"Image file exceeds 512 MB limit.";
         return -1;
     }
 
     int w = 0, h = 0, channels = 0;
+    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels) || w <= 0 || h <= 0) {
+        if (out_error) *out_error = L"Unsupported or corrupt image format.";
+        return -1;
+    }
+    if (w > 16384 || h > 16384) {
+        if (out_error) *out_error = L"Image dimensions exceed maximum supported size of 16384x16384.";
+        return -1;
+    }
+
     stbi_uc *pixels = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 4);
     if (!pixels || w <= 0 || h <= 0) {
         if (pixels) stbi_image_free(pixels);
@@ -456,7 +489,41 @@ bool LayerStack::merge_down(ID3D11Device *device, ID3D11DeviceContext *context, 
     uint32_t h = (doc_height > 0) ? doc_height : (std::max)(lower.height, upper.height);
     if (w == 0 || h == 0) return false;
 
-    if (!compositor.composite_pair(context, w, h, lower, upper)) {
+    auto has_enabled_fx = [](const DocumentLayer &layer) {
+        for (const auto &fx : layer.effects) {
+            if (fx.enabled) return true;
+        }
+        return false;
+    };
+
+    const bool any_fx = has_enabled_fx(lower) || has_enabled_fx(upper);
+    EffectPipeline fx_pipe;
+    LayerCompositor::LayerFilterFn layer_filter = nullptr;
+    if (any_fx) {
+        if (!fx_pipe.initialize(device)) {
+            return false;
+        }
+        auto precompile_layer_fx = [&](const DocumentLayer &layer) {
+            for (const auto &eff : layer.effects) {
+                if (!eff.enabled || eff.file_path.empty() || eff.file_path.rfind("builtin", 0) == 0) continue;
+                if (fx_pipe.has_runtime(eff.file_path)) continue;
+                std::filesystem::path fpath = utf8_to_path(eff.file_path);
+                std::error_code ec;
+                if (!std::filesystem::exists(fpath, ec)) continue;
+                gui::ShaderLabEffect temp_eff = eff;
+                std::string err;
+                fx_pipe.load_and_compile_shader(device, fpath, layer.width, layer.height, temp_eff, err);
+            }
+        };
+        precompile_layer_fx(lower);
+        precompile_layer_fx(upper);
+        layer_filter = [&](DocumentLayer &layer, ID3D11ShaderResourceView *src_srv) -> ID3D11ShaderResourceView * {
+            if (!src_srv || !has_enabled_fx(layer)) return src_srv;
+            return fx_pipe.process(context, src_srv, layer.width, layer.height, layer.effects, nullptr, 1.0f / 60.0f);
+        };
+    }
+
+    if (!compositor.composite_pair(context, w, h, lower, upper, layer_filter)) {
         return false;
     }
 
@@ -756,13 +823,6 @@ bool LayerCompositor::ensure_targets(uint32_t w, uint32_t h) {
         return true;
     }
 
-    m_comp_srv_a.Reset();
-    m_comp_srv_b.Reset();
-    m_comp_rtv_a.Reset();
-    m_comp_rtv_b.Reset();
-    m_comp_tex_a.Reset();
-    m_comp_tex_b.Reset();
-
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = w;
     desc.Height = h;
@@ -773,13 +833,25 @@ bool LayerCompositor::ensure_targets(uint32_t w, uint32_t h) {
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
 
-    if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_comp_tex_a))) return false;
-    if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &m_comp_tex_b))) return false;
-    if (FAILED(m_device->CreateRenderTargetView(m_comp_tex_a.Get(), nullptr, &m_comp_rtv_a))) return false;
-    if (FAILED(m_device->CreateRenderTargetView(m_comp_tex_b.Get(), nullptr, &m_comp_rtv_b))) return false;
-    if (FAILED(m_device->CreateShaderResourceView(m_comp_tex_a.Get(), nullptr, &m_comp_srv_a))) return false;
-    if (FAILED(m_device->CreateShaderResourceView(m_comp_tex_b.Get(), nullptr, &m_comp_srv_b))) return false;
+    ComPtr<ID3D11Texture2D> new_tex_a, new_tex_b;
+    ComPtr<ID3D11RenderTargetView> new_rtv_a, new_rtv_b;
+    ComPtr<ID3D11ShaderResourceView> new_srv_a, new_srv_b;
 
+    if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &new_tex_a))) return false;
+    if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &new_tex_b))) return false;
+    if (FAILED(m_device->CreateRenderTargetView(new_tex_a.Get(), nullptr, &new_rtv_a))) return false;
+    if (FAILED(m_device->CreateRenderTargetView(new_tex_b.Get(), nullptr, &new_rtv_b))) return false;
+    if (FAILED(m_device->CreateShaderResourceView(new_tex_a.Get(), nullptr, &new_srv_a))) return false;
+    if (FAILED(m_device->CreateShaderResourceView(new_tex_b.Get(), nullptr, &new_srv_b))) return false;
+
+    m_comp_tex_a = std::move(new_tex_a);
+    m_comp_tex_b = std::move(new_tex_b);
+    m_comp_rtv_a = std::move(new_rtv_a);
+    m_comp_rtv_b = std::move(new_rtv_b);
+    m_comp_srv_a = std::move(new_srv_a);
+    m_comp_srv_b = std::move(new_srv_b);
+    m_last_tex = nullptr;
+    m_last_srv = nullptr;
     m_w = w;
     m_h = h;
     return true;
