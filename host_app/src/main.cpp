@@ -37,6 +37,10 @@ using ShaderLabUniform = gui::ShaderLabUniform;
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <unordered_map>
+#include <cctype>
+#include <cstring>
+#include <iterator>
 
 static std::string wide_to_utf8(const std::wstring &wstr) {
     if (wstr.empty()) return {};
@@ -62,6 +66,76 @@ static std::wstring utf8_to_wide(const std::string &str) {
 #include <chrono>
 
 namespace fs = std::filesystem;
+
+static bool has_ascii_token_ci(const std::string &haystack_lower, const char *token_lower) {
+    const size_t tlen = std::strlen(token_lower);
+    if (tlen == 0 || haystack_lower.size() < tlen) return false;
+    size_t pos = 0;
+    while ((pos = haystack_lower.find(token_lower, pos)) != std::string::npos) {
+        bool left_ok = (pos == 0) || (!std::isalnum(static_cast<unsigned char>(haystack_lower[pos - 1])) && haystack_lower[pos - 1] != '_');
+        size_t end = pos + tlen;
+        bool right_ok = (end >= haystack_lower.size()) || (!std::isalnum(static_cast<unsigned char>(haystack_lower[end])) && haystack_lower[end] != '_');
+        if (left_ok && right_ok) return true;
+        pos = end;
+    }
+    return false;
+}
+
+static bool is_shader_file_temporal(const ShaderLabEffect &eff) {
+    if (eff.file_path.empty() || eff.file_path.rfind("builtin", 0) == 0) {
+        std::string lname = eff.name;
+        std::transform(lname.begin(), lname.end(), lname.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return lname.find("grain") != std::string::npos;
+    }
+
+    struct CacheEntry {
+        fs::file_time_type mtime{};
+        bool has_mtime = false;
+        bool temporal = false;
+    };
+    static std::unordered_map<std::string, CacheEntry> s_cache;
+
+    std::error_code ec;
+    fs::path p(eff.file_path);
+    auto mt = fs::last_write_time(p, ec);
+    auto it = s_cache.find(eff.file_path);
+    if (it != s_cache.end() && it->second.has_mtime && !ec && it->second.mtime == mt) {
+        return it->second.temporal;
+    }
+
+    bool temporal = false;
+    std::ifstream ifs(p, std::ios::binary);
+    if (ifs.is_open()) {
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        std::string compact;
+        compact.reserve(content.size());
+        std::string lower;
+        lower.reserve(content.size());
+        for (unsigned char ch : content) {
+            char lc = static_cast<char>(std::tolower(ch));
+            lower.push_back(lc);
+            if (!std::isspace(ch)) compact.push_back(lc);
+        }
+        // Check ReShade uniform sources and Unity/Godot time builtins
+        if (compact.find("source=\"timer\"") != std::string::npos ||
+            compact.find("source=\"framecount\"") != std::string::npos ||
+            compact.find("source=\"frametime\"") != std::string::npos ||
+            compact.find("source=\"random\"") != std::string::npos ||
+            has_ascii_token_ci(lower, "_time") ||
+            has_ascii_token_ci(lower, "_sintime") ||
+            content.find("TIME") != std::string::npos) {
+            temporal = true;
+        }
+    } else {
+        temporal = true;
+    }
+
+    CacheEntry ce;
+    if (!ec) { ce.mtime = mt; ce.has_mtime = true; }
+    ce.temporal = temporal;
+    s_cache[eff.file_path] = ce;
+    return temporal;
+}
 
 struct StageEvent {
     std::wstring dir_key;
@@ -1228,7 +1302,8 @@ static int run_app(int argc, wchar_t **argv) {
     };
 
     auto open_image_path_as_tab = [&](const std::wstring &orig_path, bool update_ipc = true) -> bool {
-        if (orig_path.empty() || !fs::exists(orig_path)) return false;
+        std::error_code exist_ec;
+        if (orig_path.empty() || !fs::exists(orig_path, exist_ec)) return false;
 
         int existing_idx = find_open_doc_by_path(orig_path);
         if (existing_idx >= 0) {
@@ -1242,6 +1317,9 @@ static int run_app(int argc, wchar_t **argv) {
                 sync_tabs_to_ui();
             }
             if (update_ipc && control_block) {
+                if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    wcsncpy_s(control_block->preview_path, kMaxPathW, app_documents[active_doc_idx].file_path.c_str(), _TRUNCATE);
+                }
                 control_block->view_image_width = active_image.width;
                 control_block->view_image_height = active_image.height;
                 sync_depth_to_ipc();
@@ -1255,6 +1333,11 @@ static int run_app(int argc, wchar_t **argv) {
         LoadedImage new_preview;
         if (!ImageLoader::load_from_file(gfx.get_device(), work_path.c_str(), new_preview)) {
             remove_doc_workspace_dir(doc_key);
+            std::wstring err = !new_preview.error_msg.empty()
+                ? new_preview.error_msg
+                : (L"Failed to load image: " + fs::path(orig_path).filename().wstring());
+            set_host_status(control_block, err);
+            custom_ui.set_status_message(wide_to_utf8(err), true, 6.0f);
             return false;
         }
 
@@ -1282,21 +1365,31 @@ static int run_app(int argc, wchar_t **argv) {
 
     std::function<bool(int, bool, const std::wstring &)> do_save_project_fn;
 
+    enum class PendingTabCloseMode { None = 0, Single, Others, All };
+    struct PendingTabCloseState {
+        PendingTabCloseMode mode = PendingTabCloseMode::None;
+        uint32_t target_doc_id = 0;
+        bool modal_open_req = false;
+    } pending_tab_close;
+
+    auto is_headless_or_hidden = [&]() -> bool {
+        if (GetEnvironmentVariableW(L"SHADERLAB_HEADLESS", nullptr, 0) > 0) return true;
+        HWND hwnd = gfx.get_hwnd();
+        return !hwnd || !IsWindowVisible(hwnd);
+    };
+
     auto close_document = [&](int idx, bool force = false) -> bool {
         if (idx < 0 || idx >= static_cast<int>(app_documents.size())) return false;
         save_active_doc_state(active_doc_idx);
         auto &doc = app_documents[idx];
         if (!force && doc.is_dirty) {
-            std::wstring name = doc.display_name.empty() ? L"Untitled" : doc.display_name;
-            std::wstring prompt = L"Document \"" + name + L"\" has unsaved changes.\n\nDo you want to save before closing?";
-            int res = MessageBoxW(gfx.get_hwnd(), prompt.c_str(), L"ShaderLab - Unsaved Changes", MB_YESNOCANCEL | MB_ICONWARNING);
-            if (res == IDCANCEL) {
+            if (is_headless_or_hidden()) {
+                host_log::warn_w("Host", L"Closing unsaved document in headless/hidden mode: " + doc.display_name);
+            } else {
+                pending_tab_close.mode = PendingTabCloseMode::Single;
+                pending_tab_close.target_doc_id = doc.id;
+                pending_tab_close.modal_open_req = true;
                 return false;
-            }
-            if (res == IDYES) {
-                if (!do_save_project_fn || !do_save_project_fn(idx, false, L"")) {
-                    return false;
-                }
             }
         }
 
@@ -1329,17 +1422,43 @@ static int run_app(int argc, wchar_t **argv) {
     auto close_other_documents = [&](int keep_idx) {
         if (keep_idx < 0 || keep_idx >= static_cast<int>(app_documents.size())) return;
         save_active_doc_state(active_doc_idx);
+        const uint32_t keep_id = app_documents[keep_idx].id;
+        bool any_dirty = false;
+        for (int i = 0; i < static_cast<int>(app_documents.size()); ++i) {
+            if (i != keep_idx && app_documents[i].is_dirty) {
+                any_dirty = true;
+                break;
+            }
+        }
+        if (any_dirty && !is_headless_or_hidden()) {
+            pending_tab_close.mode = PendingTabCloseMode::Others;
+            pending_tab_close.target_doc_id = keep_id;
+            pending_tab_close.modal_open_req = true;
+            return;
+        }
         for (int i = static_cast<int>(app_documents.size()) - 1; i >= 0; --i) {
-            if (i == keep_idx) continue;
-            if (!close_document(i, false)) return;
-            if (i < keep_idx) keep_idx--;
+            if (app_documents[i].id == keep_id) continue;
+            close_document(i, true);
         }
     };
 
     auto close_all_documents = [&]() {
         save_active_doc_state(active_doc_idx);
+        bool any_dirty = false;
+        for (const auto &d : app_documents) {
+            if (d.is_dirty) {
+                any_dirty = true;
+                break;
+            }
+        }
+        if (any_dirty && !is_headless_or_hidden()) {
+            pending_tab_close.mode = PendingTabCloseMode::All;
+            pending_tab_close.target_doc_id = 0;
+            pending_tab_close.modal_open_req = true;
+            return;
+        }
         for (int i = static_cast<int>(app_documents.size()) - 1; i >= 0; --i) {
-            if (!close_document(i, false)) return;
+            close_document(i, true);
         }
     };
 
@@ -1401,7 +1520,38 @@ static int run_app(int argc, wchar_t **argv) {
         }
     };
 
-    auto render_doc_composite_srv = [&](AppDocument &tdoc, float frame_dt) -> ID3D11ShaderResourceView * {
+    auto resolve_doc_base_srv = [&](AppDocument &tdoc, float frame_dt) -> ID3D11ShaderResourceView * {
+        ID3D11ShaderResourceView *base_srv = tdoc.image.srv.Get();
+        if (tdoc.layer_stack.layers.empty() || tdoc.layer_stack.doc_width == 0 || tdoc.layer_stack.doc_height == 0) {
+            return base_srv;
+        }
+        if (tdoc.layer_stack.layers.size() == 1) {
+            auto &only = tdoc.layer_stack.layers.front();
+            bool has_enabled_layer_fx = false;
+            if (!custom_ui.is_master_bypass_active()) {
+                for (const auto &efx : only.effects) {
+                    if (efx.enabled) { has_enabled_layer_fx = true; break; }
+                }
+            }
+            if (only.visible &&
+                only.blend_mode == gui::BlendMode::Normal &&
+                std::abs(only.opacity - 1.0f) <= 1e-4f &&
+                std::abs(only.offset_x) <= 1e-4f &&
+                std::abs(only.offset_y) <= 1e-4f &&
+                std::abs(only.rotation_deg) <= 1e-4f &&
+                std::abs(only.scale_x - 1.0f) <= 1e-4f &&
+                std::abs(only.scale_y - 1.0f) <= 1e-4f &&
+                only.width == tdoc.layer_stack.doc_width &&
+                only.height == tdoc.layer_stack.doc_height &&
+                !has_enabled_layer_fx) {
+                if (only.gpu_dirty || !only.srv) {
+                    only.sync_to_gpu(gfx.get_device(), gfx.get_context());
+                }
+                if (only.srv) {
+                    return only.srv.Get();
+                }
+            }
+        }
         auto layer_filter = [&](DocumentLayer &layer, ID3D11ShaderResourceView *src_srv) -> ID3D11ShaderResourceView * {
             if (custom_ui.is_master_bypass_active() || layer.effects.empty() || !src_srv) return src_srv;
             return pipeline.process(
@@ -1414,19 +1564,25 @@ static int run_app(int argc, wchar_t **argv) {
                 frame_dt
             );
         };
-        ID3D11ShaderResourceView *base_srv = tdoc.image.srv.Get();
-        if (!tdoc.layer_stack.layers.empty() && tdoc.layer_stack.doc_width > 0 && tdoc.layer_stack.doc_height > 0) {
-            if (auto *comp = layer_compositor.composite_stack(
-                    gfx.get_context(),
-                    tdoc.layer_stack.doc_width,
-                    tdoc.layer_stack.doc_height,
-                    tdoc.layer_stack.layers,
-                    layer_filter)) {
-                base_srv = comp;
-            } else {
-                host_log::warn("Compositor", "composite_stack returned null for doc export/render");
+        if (auto *comp = layer_compositor.composite_stack(
+                gfx.get_context(),
+                tdoc.layer_stack.doc_width,
+                tdoc.layer_stack.doc_height,
+                tdoc.layer_stack.layers,
+                layer_filter)) {
+            base_srv = comp;
+        } else {
+            static bool s_warned_comp_null = false;
+            if (!s_warned_comp_null) {
+                s_warned_comp_null = true;
+                host_log::warn("Compositor", "composite_stack returned null");
             }
         }
+        return base_srv;
+    };
+
+    auto render_doc_composite_srv = [&](AppDocument &tdoc, float frame_dt) -> ID3D11ShaderResourceView * {
+        ID3D11ShaderResourceView *base_srv = resolve_doc_base_srv(tdoc, frame_dt);
         if (!base_srv || custom_ui.is_master_bypass_active()) {
             return base_srv;
         }
@@ -1446,31 +1602,45 @@ static int run_app(int argc, wchar_t **argv) {
         );
     };
 
-    auto do_save_project = [&](int doc_idx, bool force_save_as, const std::wstring &explicit_path = L"") -> bool {
-        if (doc_idx < 0 || doc_idx >= static_cast<int>(app_documents.size())) return false;
-        save_active_doc_state(active_doc_idx);
-        auto &doc = app_documents[doc_idx];
+    struct TempFileCleanup {
+        fs::path path;
+        ~TempFileCleanup() {
+            if (!path.empty()) {
+                std::error_code ec;
+                fs::remove(path, ec);
+            }
+        }
+    };
 
+    struct ProjectSnapshotPayload {
         project_file::ViewportState vs;
-        vs.zoom = doc.zoom;
-        vs.angle = doc.angle;
-        vs.pan[0] = doc.pan_x;
-        vs.pan[1] = doc.pan_y;
-        vs.is_fullscreen = gfx.is_fullscreen();
-        vs.lock_pan = viewport.is_lock_pan();
-        vs.lock_zoom = viewport.is_lock_zoom();
-        vs.lock_rot = viewport.is_lock_rotate();
-
         project_file::DepthState ds;
-        ds.has_depth = doc.image.has_depth;
-        ds.far_plane = doc.image.far_plane;
-        fs::path temp_depth_sidecar;
-        if (ds.has_depth && !doc.image.depth_pixels.empty() && doc.image.depth_width > 0 && doc.image.depth_height > 0) {
+        std::vector<project_file::SerializedLayerEntry> layers;
+        project_file::ExtraProjectState extra;
+        std::vector<uint8_t> preset_ini;
+        uint32_t canvas_w = 0;
+        uint32_t canvas_h = 0;
+        TempFileCleanup temp_depth_cleanup;
+    };
+
+    auto build_project_snapshot_payload = [&](const AppDocument &doc, const wchar_t *temp_depth_prefix, ProjectSnapshotPayload &out, std::string &out_err) -> bool {
+        out.vs.zoom = doc.zoom;
+        out.vs.angle = doc.angle;
+        out.vs.pan[0] = doc.pan_x;
+        out.vs.pan[1] = doc.pan_y;
+        out.vs.is_fullscreen = gfx.is_fullscreen();
+        out.vs.lock_pan = viewport.is_lock_pan();
+        out.vs.lock_zoom = viewport.is_lock_zoom();
+        out.vs.lock_rot = viewport.is_lock_rotate();
+
+        out.ds.has_depth = doc.image.has_depth;
+        out.ds.far_plane = doc.image.far_plane;
+        if (out.ds.has_depth && !doc.image.depth_pixels.empty() && doc.image.depth_width > 0 && doc.image.depth_height > 0) {
             fs::path ws_dir = get_workspace_root();
             if (!ws_dir.empty()) {
                 std::error_code dec;
                 fs::create_directories(ws_dir, dec);
-                temp_depth_sidecar = ws_dir / (L"save_depth_" + std::to_wstring(doc.id) + L".sldepth");
+                fs::path temp_depth_sidecar = ws_dir / (std::wstring(temp_depth_prefix) + std::to_wstring(doc.id) + L".sldepth");
                 SidecarDepthHeader sh = {};
                 sh.width = doc.image.depth_width;
                 sh.height = doc.image.depth_height;
@@ -1480,19 +1650,22 @@ static int run_app(int argc, wchar_t **argv) {
                 sh.raw_byte_size = static_cast<uint32_t>(doc.image.depth_pixels.size() * sizeof(float));
                 std::string d_err;
                 if (depth_file::write_sidecar(wide_to_utf8(temp_depth_sidecar.wstring()), sh, doc.image.depth_pixels.data(), doc.image.depth_pixels.size(), d_err)) {
-                    ds.depth_sidecar_path = temp_depth_sidecar.wstring();
+                    out.ds.depth_sidecar_path = temp_depth_sidecar.wstring();
+                    out.temp_depth_cleanup.path = temp_depth_sidecar;
+                } else {
+                    host_log::warn("Project", "Failed to write temp depth sidecar: " + d_err);
                 }
             }
         }
-        if (ds.has_depth && ds.depth_sidecar_path.empty() && !doc.file_path.empty()) {
+        if (out.ds.has_depth && out.ds.depth_sidecar_path.empty() && !doc.file_path.empty()) {
             fs::path sidecar = fs::path(doc.file_path);
             sidecar.replace_extension(L".sldepth");
             std::error_code dec;
-            if (fs::exists(sidecar, dec)) ds.depth_sidecar_path = sidecar.wstring();
+            if (fs::exists(sidecar, dec)) out.ds.depth_sidecar_path = sidecar.wstring();
         }
 
-        std::vector<project_file::SerializedLayerEntry> serialized_layers;
-        serialized_layers.reserve(doc.layer_stack.layers.size());
+        out.layers.clear();
+        out.layers.reserve(doc.layer_stack.layers.size());
         for (const auto &layer : doc.layer_stack.layers) {
             project_file::SerializedLayerEntry entry;
             entry.id = layer.id;
@@ -1513,7 +1686,10 @@ static int run_app(int argc, wchar_t **argv) {
             entry.width = layer.width;
             entry.height = layer.height;
             if (!layer.rgba_pixels.empty() && layer.width > 0 && layer.height > 0) {
-                lifecycle_ops::encode_rgba_to_png_bytes(layer.rgba_pixels.data(), layer.width, layer.height, entry.png_bytes);
+                if (!lifecycle_ops::encode_rgba_to_png_bytes(layer.rgba_pixels.data(), layer.width, layer.height, entry.png_bytes)) {
+                    out_err = "Failed to encode layer PNG bytes for layer '" + layer.name + "'";
+                    return false;
+                }
             }
             if (layer.is_text_layer) {
                 entry.text_utf8 = wide_to_utf8(layer.text_content);
@@ -1541,29 +1717,49 @@ static int run_app(int argc, wchar_t **argv) {
                 auto ini_bytes = lifecycle_ops::serialize_effects_to_preset_ini(layer.effects);
                 entry.effects_ini.assign(ini_bytes.begin(), ini_bytes.end());
             }
-            serialized_layers.push_back(std::move(entry));
+            out.layers.push_back(std::move(entry));
+        }
+
+        out.canvas_w = doc.layer_stack.doc_width > 0 ? doc.layer_stack.doc_width : doc.image.width;
+        out.canvas_h = doc.layer_stack.doc_height > 0 ? doc.layer_stack.doc_height : doc.image.height;
+
+        out.extra = {};
+        out.extra.flip_horizontal = doc.flip_horizontal;
+        out.extra.flip_vertical = doc.flip_vertical;
+        out.extra.depth_invert = doc.depth_invert;
+        out.extra.master_bypass = doc.master_bypass;
+        out.extra.erase_mask = doc.erase_state.mask;
+        out.extra.erase_mask_w = doc.erase_state.mask_w;
+        out.extra.erase_mask_h = doc.erase_state.mask_h;
+        out.extra.erase_stage_idx = doc.erase_state.stage_idx;
+        out.extra.erase_base_img = doc.erase_state.base_img;
+        for (const auto &es : doc.erase_state.stages) {
+            out.extra.erase_stages.push_back({ es.img, es.sidecar });
+        }
+
+        out.preset_ini = lifecycle_ops::serialize_effects_to_preset_ini(doc.effects);
+        return true;
+    };
+
+    auto do_save_project = [&](int doc_idx, bool force_save_as, const std::wstring &explicit_path = L"") -> bool {
+        if (doc_idx < 0 || doc_idx >= static_cast<int>(app_documents.size())) return false;
+        save_active_doc_state(active_doc_idx);
+        auto &doc = app_documents[doc_idx];
+
+        ProjectSnapshotPayload payload;
+        std::string payload_err;
+        if (!build_project_snapshot_payload(doc, L"save_depth_", payload, payload_err)) {
+            host_log::error("Project", payload_err);
+            set_host_status(control_block, L"Save failed: " + utf8_to_wide(payload_err));
+            custom_ui.set_status_message("Save failed: " + payload_err, true, 6.0f);
+            return false;
         }
 
         std::wstring proj_path = !explicit_path.empty() ? explicit_path : doc.project_path;
         bool use_force_as = explicit_path.empty() && (force_save_as || proj_path.empty());
-        std::wstring src_img = (!doc.file_path.empty() && fs::exists(doc.file_path)) ? doc.file_path : doc.source_path;
+        std::error_code src_ec;
+        std::wstring src_img = (!doc.file_path.empty() && fs::exists(doc.file_path, src_ec)) ? doc.file_path : doc.source_path;
         std::wstring stem = fs::path(doc.display_name.empty() ? L"ShaderLab_Project" : doc.display_name).stem().wstring();
-        const uint32_t canvas_w = doc.layer_stack.doc_width > 0 ? doc.layer_stack.doc_width : doc.image.width;
-        const uint32_t canvas_h = doc.layer_stack.doc_height > 0 ? doc.layer_stack.doc_height : doc.image.height;
-
-        project_file::ExtraProjectState extra_state;
-        extra_state.flip_horizontal = doc.flip_horizontal;
-        extra_state.flip_vertical = doc.flip_vertical;
-        extra_state.depth_invert = doc.depth_invert;
-        extra_state.master_bypass = doc.master_bypass;
-        extra_state.erase_mask = doc.erase_state.mask;
-        extra_state.erase_mask_w = doc.erase_state.mask_w;
-        extra_state.erase_mask_h = doc.erase_state.mask_h;
-        extra_state.erase_stage_idx = doc.erase_state.stage_idx;
-        extra_state.erase_base_img = doc.erase_state.base_img;
-        for (const auto &es : doc.erase_state.stages) {
-            extra_state.erase_stages.push_back({ es.img, es.sidecar });
-        }
 
         std::wstring err;
         if (!lifecycle_ops::execute_save_project_archive(
@@ -1572,15 +1768,15 @@ static int run_app(int argc, wchar_t **argv) {
                 use_force_as,
                 src_img,
                 doc.effects,
-                vs,
-                ds,
-                serialized_layers,
-                canvas_w,
-                canvas_h,
+                payload.vs,
+                payload.ds,
+                payload.layers,
+                payload.canvas_w,
+                payload.canvas_h,
                 doc.layer_stack.active_index,
                 stem,
                 err,
-                &extra_state)) {
+                &payload.extra)) {
             if (!err.empty()) {
                 set_host_status(control_block, L"Save failed: " + err);
                 custom_ui.set_status_message("Save failed: " + wide_to_utf8(err), true);
@@ -1625,45 +1821,64 @@ static int run_app(int argc, wchar_t **argv) {
         if (std::abs(norm_ang) > 0.01f) {
             std::vector<uint8_t> src_rgba;
             uint32_t sw = 0, sh = 0;
-            if (lifecycle_ops::readback_texture_rgba(gfx.get_device(), gfx.get_context(), tex.Get(), src_rgba, sw, sh, false) && sw > 0 && sh > 0) {
-                uint32_t rw = 0, rh = 0;
-                ViewportController::get_rotated_aabb(sw, sh, norm_ang, rw, rh);
-                std::vector<uint8_t> rot_rgba(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u, 0);
-                const float rad = norm_ang * (3.14159265358979323846f / 180.0f);
-                const float c = std::cos(rad), s = std::sin(rad);
-                const float scx = static_cast<float>(sw) * 0.5f, scy = static_cast<float>(sh) * 0.5f;
-                const float rcx = static_cast<float>(rw) * 0.5f, rcy = static_cast<float>(rh) * 0.5f;
-                for (uint32_t dy = 0; dy < rh; ++dy) {
-                    for (uint32_t dx = 0; dx < rw; ++dx) {
-                        const float px = static_cast<float>(dx) + 0.5f - rcx;
-                        const float py = static_cast<float>(dy) + 0.5f - rcy;
-                        const float sx = px * c + py * s + scx - 0.5f;
-                        const float sy = -px * s + py * c + scy - 0.5f;
-                        if (sx < 0.0f || sy < 0.0f || sx >= static_cast<float>(sw - 1) || sy >= static_cast<float>(sh - 1)) continue;
-                        const uint32_t x0 = static_cast<uint32_t>(sx), y0 = static_cast<uint32_t>(sy);
-                        const float fx = sx - static_cast<float>(x0), fy = sy - static_cast<float>(y0);
-                        const size_t i00 = (static_cast<size_t>(y0) * sw + x0) * 4u;
-                        const size_t i10 = i00 + 4u;
-                        const size_t i01 = i00 + static_cast<size_t>(sw) * 4u;
-                        const size_t i11 = i01 + 4u;
-                        const size_t di = (static_cast<size_t>(dy) * rw + dx) * 4u;
-                        for (int ch = 0; ch < 4; ++ch) {
-                            float top = src_rgba[i00 + ch] + (src_rgba[i10 + ch] - src_rgba[i00 + ch]) * fx;
-                            float bot = src_rgba[i01 + ch] + (src_rgba[i11 + ch] - src_rgba[i01 + ch]) * fx;
-                            rot_rgba[di + ch] = static_cast<uint8_t>(std::clamp(top + (bot - top) * fy + 0.5f, 0.0f, 255.0f));
-                        }
+            if (!lifecycle_ops::readback_texture_rgba(gfx.get_device(), gfx.get_context(), tex.Get(), src_rgba, sw, sh, false) || sw == 0 || sh == 0) {
+                set_host_status(control_block, L"Export failed: could not read back image for rotation");
+                custom_ui.set_status_message("Export failed: could not read back image for rotation", true, 6.0f);
+                return false;
+            }
+            uint32_t rw = 0, rh = 0;
+            ViewportController::get_rotated_aabb(sw, sh, norm_ang, rw, rh);
+            if (rw == 0 || rh == 0 || rw > 16384 || rh > 16384) {
+                std::string msg = "Export failed: rotated canvas (" + std::to_string(rw) + "x" + std::to_string(rh) + ") exceeds 16384px limit";
+                set_host_status(control_block, utf8_to_wide(msg));
+                custom_ui.set_status_message(msg, true, 6.0f);
+                return false;
+            }
+            std::vector<uint8_t> rot_rgba;
+            try {
+                rot_rgba.assign(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u, 0);
+            } catch (const std::bad_alloc &) {
+                set_host_status(control_block, L"Export failed: out of memory rotating image");
+                custom_ui.set_status_message("Export failed: out of memory rotating image", true, 6.0f);
+                return false;
+            }
+            const float rad = norm_ang * (3.14159265358979323846f / 180.0f);
+            const float c = std::cos(rad), s = std::sin(rad);
+            const float scx = static_cast<float>(sw) * 0.5f, scy = static_cast<float>(sh) * 0.5f;
+            const float rcx = static_cast<float>(rw) * 0.5f, rcy = static_cast<float>(rh) * 0.5f;
+            for (uint32_t dy = 0; dy < rh; ++dy) {
+                for (uint32_t dx = 0; dx < rw; ++dx) {
+                    const float px = static_cast<float>(dx) + 0.5f - rcx;
+                    const float py = static_cast<float>(dy) + 0.5f - rcy;
+                    const float sx = px * c + py * s + scx - 0.5f;
+                    const float sy = -px * s + py * c + scy - 0.5f;
+                    if (sx < 0.0f || sy < 0.0f || sx >= static_cast<float>(sw - 1) || sy >= static_cast<float>(sh - 1)) continue;
+                    const uint32_t x0 = static_cast<uint32_t>(sx), y0 = static_cast<uint32_t>(sy);
+                    const float fx = sx - static_cast<float>(x0), fy = sy - static_cast<float>(y0);
+                    const size_t i00 = (static_cast<size_t>(y0) * sw + x0) * 4u;
+                    const size_t i10 = i00 + 4u;
+                    const size_t i01 = i00 + static_cast<size_t>(sw) * 4u;
+                    const size_t i11 = i01 + 4u;
+                    const size_t di = (static_cast<size_t>(dy) * rw + dx) * 4u;
+                    for (int ch = 0; ch < 4; ++ch) {
+                        float top = src_rgba[i00 + ch] + (src_rgba[i10 + ch] - src_rgba[i00 + ch]) * fx;
+                        float bot = src_rgba[i01 + ch] + (src_rgba[i11 + ch] - src_rgba[i01 + ch]) * fx;
+                        rot_rgba[di + ch] = static_cast<uint8_t>(std::clamp(top + (bot - top) * fy + 0.5f, 0.0f, 255.0f));
                     }
                 }
-                D3D11_TEXTURE2D_DESC rtd{};
-                rtd.Width = rw; rtd.Height = rh; rtd.MipLevels = 1; rtd.ArraySize = 1;
-                rtd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rtd.SampleDesc.Count = 1;
-                rtd.Usage = D3D11_USAGE_IMMUTABLE; rtd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                D3D11_SUBRESOURCE_DATA rinit{ rot_rgba.data(), rw * 4u, 0 };
-                ComPtr<ID3D11Texture2D> rtex;
-                if (SUCCEEDED(gfx.get_device()->CreateTexture2D(&rtd, &rinit, &rtex)) && rtex) {
-                    export_tex = rtex;
-                }
             }
+            D3D11_TEXTURE2D_DESC rtd{};
+            rtd.Width = rw; rtd.Height = rh; rtd.MipLevels = 1; rtd.ArraySize = 1;
+            rtd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rtd.SampleDesc.Count = 1;
+            rtd.Usage = D3D11_USAGE_IMMUTABLE; rtd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA rinit{ rot_rgba.data(), rw * 4u, 0 };
+            ComPtr<ID3D11Texture2D> rtex;
+            if (FAILED(gfx.get_device()->CreateTexture2D(&rtd, &rinit, &rtex)) || !rtex) {
+                set_host_status(control_block, L"Export failed: could not create rotated GPU texture");
+                custom_ui.set_status_message("Export failed: could not create rotated GPU texture", true, 6.0f);
+                return false;
+            }
+            export_tex = rtex;
         }
 
         std::wstring err;
@@ -1680,6 +1895,7 @@ static int run_app(int argc, wchar_t **argv) {
                 err)) {
             if (!err.empty()) {
                 set_host_status(control_block, L"Export failed: " + err);
+                custom_ui.set_status_message("Export failed: " + wide_to_utf8(err), true, 6.0f);
             }
             return false;
         }
@@ -1695,8 +1911,10 @@ static int run_app(int argc, wchar_t **argv) {
         std::vector<AppDocument> *docs = nullptr;
         int *active_idx = nullptr;
         CustomUI *ui = nullptr;
+        SharedControlBlock *block = nullptr;
         std::function<void(int)> save_active_fn;
-    } close_hook_ctx{ &confirmed_exit, &app_documents, &active_doc_idx, &custom_ui, save_active_doc_state };
+        uint64_t last_active_job_warn_ms = 0;
+    } close_hook_ctx{ &confirmed_exit, &app_documents, &active_doc_idx, &custom_ui, control_block, save_active_doc_state, 0 };
 
     gfx.set_close_request_hook([](void *user) -> bool {
         auto *ctx = static_cast<CloseHookCtx *>(user);
@@ -1715,8 +1933,30 @@ static int run_app(int argc, wchar_t **argv) {
                 }
             }
         }
+        const bool active_job =
+            DepthManager::get().is_processing() ||
+            DepthManager::get().is_downloading() ||
+            EraseTool::get().is_processing() ||
+            EraseTool::get().is_downloading() ||
+            UpscaleManager::get().is_running() ||
+            UpscaleManager::get().is_downloading() ||
+            (ctx->block && ctx->block->export_state != ExportState::Idle);
         if (any_dirty && ctx->ui) {
+            if (active_job) {
+                ctx->ui->set_status_message("Background AI/export job is still running", true, 5.0f);
+            }
             ctx->ui->open_unsaved_exit_modal();
+            return true;
+        }
+        if (active_job) {
+            const uint64_t now_ms = GetTickCount64();
+            if (ctx->last_active_job_warn_ms != 0 && (now_ms - ctx->last_active_job_warn_ms) < 4000) {
+                return false;
+            }
+            ctx->last_active_job_warn_ms = now_ms;
+            if (ctx->ui) {
+                ctx->ui->set_status_message("AI/export job in progress — click Close again within 4s to force exit", true, 4.0f);
+            }
             return true;
         }
         return false;
@@ -1746,17 +1986,93 @@ static int run_app(int argc, wchar_t **argv) {
     custom_ui.on_redo = [&]() { perform_doc_redo(); };
 
     custom_ui.render_exit_modal_fn = [&]() {
-        if (!custom_ui.is_unsaved_exit_modal_open()) return;
-        gui::ExitModalDecision dec = gui::render_unsaved_exit_modal(
-            custom_ui.m_show_unsaved_exit_modal,
-            custom_ui.m_unsaved_exit_modal_open,
-            custom_ui.get_tabs(),
-            &custom_ui.get_dom_mut()
-        );
-        if (dec == gui::ExitModalDecision::SaveAndExit) {
-            custom_ui.m_req_save_and_exit = true;
-        } else if (dec == gui::ExitModalDecision::DontSaveAndExit) {
-            custom_ui.m_req_force_exit_without_saving = true;
+        if (custom_ui.is_unsaved_exit_modal_open()) {
+            gui::ExitModalDecision dec = gui::render_unsaved_exit_modal(
+                custom_ui.m_show_unsaved_exit_modal,
+                custom_ui.m_unsaved_exit_modal_open,
+                custom_ui.get_tabs(),
+                &custom_ui.get_dom_mut()
+            );
+            if (dec == gui::ExitModalDecision::SaveAndExit) {
+                custom_ui.m_req_save_and_exit = true;
+            } else if (dec == gui::ExitModalDecision::DontSaveAndExit) {
+                custom_ui.m_req_force_exit_without_saving = true;
+            }
+        }
+
+        if (pending_tab_close.mode != PendingTabCloseMode::None) {
+            constexpr const char *kCloseModalId = "Unsaved Changes###CloseTabUnsavedModal";
+            if (pending_tab_close.modal_open_req) {
+                ImGui::OpenPopup(kCloseModalId);
+                pending_tab_close.modal_open_req = false;
+            }
+            if (ImGuiViewport *vp = ImGui::GetMainViewport()) {
+                ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            }
+            ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
+            const ImGuiWindowFlags mflags =
+                ImGuiWindowFlags_AlwaysAutoResize |
+                ImGuiWindowFlags_NoMove |
+                ImGuiWindowFlags_NoCollapse |
+                ImGuiWindowFlags_NoSavedSettings;
+            if (ImGui::BeginPopupModal(kCloseModalId, nullptr, mflags)) {
+                auto is_target_doc = [&](const AppDocument &d) -> bool {
+                    if (pending_tab_close.mode == PendingTabCloseMode::Single) return d.id == pending_tab_close.target_doc_id;
+                    if (pending_tab_close.mode == PendingTabCloseMode::Others) return d.id != pending_tab_close.target_doc_id;
+                    return pending_tab_close.mode == PendingTabCloseMode::All;
+                };
+                ImGui::TextWrapped("Save unsaved document changes before closing?");
+                ImGui::Spacing();
+                for (const auto &d : app_documents) {
+                    if (d.is_dirty && is_target_doc(d)) {
+                        std::string nm = wide_to_utf8(d.display_name.empty() ? L"Untitled" : d.display_name);
+                        ImGui::BulletText("%s", nm.c_str());
+                    }
+                }
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::Spacing();
+                const float sp = ImGui::GetStyle().ItemSpacing.x;
+                const float btn_w = (std::max)(90.0f, (ImGui::GetContentRegionAvail().x - sp * 2.0f) / 3.0f);
+                if (ImGui::Button("Save", ImVec2(btn_w, 0.0f))) {
+                    bool all_saved = true;
+                    for (int i = 0; i < static_cast<int>(app_documents.size()); ++i) {
+                        if (app_documents[i].is_dirty && is_target_doc(app_documents[i])) {
+                            if (!do_save_project_fn || !do_save_project_fn(i, false, L"")) {
+                                all_saved = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (all_saved) {
+                        for (int i = static_cast<int>(app_documents.size()) - 1; i >= 0; --i) {
+                            if (is_target_doc(app_documents[i])) {
+                                close_document(i, true);
+                            }
+                        }
+                        pending_tab_close.mode = PendingTabCloseMode::None;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Don't Save", ImVec2(btn_w, 0.0f))) {
+                    for (int i = static_cast<int>(app_documents.size()) - 1; i >= 0; --i) {
+                        if (is_target_doc(app_documents[i])) {
+                            close_document(i, true);
+                        }
+                    }
+                    pending_tab_close.mode = PendingTabCloseMode::None;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Cancel", ImVec2(btn_w, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                    pending_tab_close.mode = PendingTabCloseMode::None;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            } else if (!pending_tab_close.modal_open_req) {
+                pending_tab_close.mode = PendingTabCloseMode::None;
+            }
         }
     };
 
@@ -1982,11 +2298,328 @@ static int run_app(int argc, wchar_t **argv) {
     sync_depth_to_ipc();
     custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
 
+    auto apply_loaded_project_state = [&](
+        AppDocument &doc,
+        const project_file::ProjectManifest &manifest,
+        const std::vector<project_file::SerializedLayerEntry> &out_layers,
+        const std::wstring &out_preset_path,
+        project_file::ExtraProjectState &out_extra,
+        bool is_recovery
+    ) {
+        if (!out_layers.empty()) {
+            doc.layer_stack.clear();
+            doc.layer_stack.doc_width = manifest.image_width > 0 ? manifest.image_width : doc.image.width;
+            doc.layer_stack.doc_height = manifest.image_height > 0 ? manifest.image_height : doc.image.height;
+            for (const auto &se : out_layers) {
+                DocumentLayer dl;
+                dl.id = se.id > 0 ? se.id : doc.layer_stack.next_layer_id++;
+                if (se.id >= doc.layer_stack.next_layer_id) doc.layer_stack.next_layer_id = se.id + 1;
+                dl.name = se.name;
+                dl.visible = se.visible;
+                dl.blend_mode = static_cast<gui::BlendMode>(std::clamp(se.blend_mode, 0, static_cast<int>(gui::BlendMode::Count) - 1));
+                dl.opacity = se.opacity;
+                dl.fill_opacity = se.fill_opacity;
+                dl.offset_x = se.offset_x;
+                dl.offset_y = se.offset_y;
+                dl.rotation_deg = se.rotation_deg;
+                dl.scale_x = se.scale_x;
+                dl.scale_y = se.scale_y;
+                dl.lock_alpha = se.lock_alpha;
+                dl.lock_pixels = se.lock_pixels;
+                dl.lock_position = se.lock_position;
+                dl.is_text_layer = (se.type == 1);
+                if (!se.effects_ini.empty()) {
+                    dl.effects = default_effects;
+                    for (auto &efx : dl.effects) efx.enabled = false;
+                    std::vector<uint8_t> ini_bytes(se.effects_ini.begin(), se.effects_ini.end());
+                    lifecycle_ops::deserialize_effects_from_preset_ini(ini_bytes, dl.effects);
+                }
+                if (!se.png_bytes.empty()) {
+                    if (!lifecycle_ops::decode_png_bytes_to_rgba(se.png_bytes, dl.rgba_pixels, dl.width, dl.height)) {
+                        host_log::error("Project", "Failed to decode PNG bytes for layer: " + se.name);
+                        custom_ui.set_status_message("Warning: corrupt layer PNG (" + se.name + ")", true, 6.0f);
+                        dl.rgba_pixels.clear();
+                        dl.width = 0;
+                        dl.height = 0;
+                    }
+                }
+                if (dl.width == 0 || dl.height == 0) {
+                    dl.width = se.width > 0 ? se.width : doc.layer_stack.doc_width;
+                    dl.height = se.height > 0 ? se.height : doc.layer_stack.doc_height;
+                    dl.rgba_pixels.assign(static_cast<size_t>(dl.width) * dl.height * 4, 0);
+                }
+                if (dl.is_text_layer) {
+                    dl.text_content = utf8_to_wide(se.text_utf8);
+                    dl.font_family = utf8_to_wide(se.font_family);
+                    dl.font_size = se.font_size;
+                    for (int c = 0; c < 4; ++c) {
+                        dl.text_color[c] = se.text_color[c];
+                        dl.stroke_color[c] = se.stroke_color[c];
+                        dl.shadow_color[c] = se.shadow_color[c];
+                    }
+                    dl.text_align = se.text_align;
+                    dl.font_bold = se.font_bold;
+                    dl.font_italic = se.font_italic;
+                    dl.font_underline = se.font_underline;
+                    dl.font_strikethrough = se.font_strikethrough;
+                    dl.line_spacing = se.line_spacing;
+                    dl.tracking = se.tracking;
+                    dl.stroke_width = se.stroke_width;
+                    dl.shadow_enabled = se.shadow_enabled;
+                    dl.shadow_offset_x = se.shadow_offset_x;
+                    dl.shadow_offset_y = se.shadow_offset_y;
+                    dl.shadow_blur = se.shadow_blur;
+                }
+                dl.mark_dirty();
+                dl.sync_to_gpu(gfx.get_device(), gfx.get_context());
+                doc.layer_stack.layers.push_back(std::move(dl));
+            }
+            if (!doc.layer_stack.layers.empty()) {
+                doc.layer_stack.active_index = std::clamp(manifest.active_layer_index, 0, static_cast<int>(doc.layer_stack.layers.size()) - 1);
+            }
+            sync_active_text_layer_settings();
+        }
+
+        // CORE-07: sync image/original_image dims to cropped canvas on reopen
+        if (manifest.image_width > 0 && manifest.image_height > 0 &&
+            (doc.image.width != manifest.image_width || doc.image.height != manifest.image_height)) {
+            doc.image.width = manifest.image_width;
+            doc.image.height = manifest.image_height;
+            if (!doc.layer_stack.layers.empty() &&
+                doc.layer_stack.layers.front().width == manifest.image_width &&
+                doc.layer_stack.layers.front().height == manifest.image_height &&
+                doc.layer_stack.layers.front().texture && doc.layer_stack.layers.front().srv) {
+                doc.image.texture = doc.layer_stack.layers.front().texture;
+                doc.image.srv = doc.layer_stack.layers.front().srv;
+            }
+            doc.original_image = doc.image;
+        }
+
+        std::error_code preset_ec;
+        if (!out_preset_path.empty() && fs::exists(out_preset_path, preset_ec)) {
+            lifecycle_ops::load_preset_ini_file(out_preset_path, doc.effects);
+            custom_ui.set_effects(doc.effects);
+        }
+
+        doc.flip_horizontal = out_extra.flip_horizontal;
+        doc.flip_vertical = out_extra.flip_vertical;
+        doc.depth_invert = out_extra.depth_invert;
+        doc.master_bypass = out_extra.master_bypass;
+        custom_ui.get_horizon_state().flip_horizontal = doc.flip_horizontal;
+        custom_ui.get_horizon_state().flip_vertical = doc.flip_vertical;
+        custom_ui.set_depth_invert(doc.depth_invert);
+        custom_ui.set_master_bypass(doc.master_bypass);
+
+        if (!out_extra.erase_mask.empty() || !out_extra.erase_stages.empty()) {
+            doc.erase_state.mask = std::move(out_extra.erase_mask);
+            doc.erase_state.mask_w = out_extra.erase_mask_w;
+            doc.erase_state.mask_h = out_extra.erase_mask_h;
+            doc.erase_state.mask_white_px = 0;
+            for (uint8_t px : doc.erase_state.mask) {
+                if (px > 0) doc.erase_state.mask_white_px++;
+            }
+            doc.erase_state.stages.clear();
+            for (const auto &se : out_extra.erase_stages) {
+                doc.erase_state.stages.push_back({ se.img_path, se.sidecar_path });
+            }
+            doc.erase_state.stage_idx = out_extra.erase_stage_idx;
+            doc.erase_state.base_img = out_extra.erase_base_img;
+            EraseTool::get().restore_document_state(doc.erase_state, gfx.get_device());
+            doc.erase_step = static_cast<uint32_t>(doc.erase_state.stage_idx);
+            doc.erase_count = doc.erase_state.stages.empty() ? 0u : static_cast<uint32_t>(doc.erase_state.stages.size() - 1);
+        }
+
+        if (manifest.depth.has_depth && manifest.depth.far_plane > 0.0f) {
+            doc.image.far_plane = manifest.depth.far_plane;
+            doc.image.has_depth = true;
+        }
+
+        doc.zoom = (manifest.view.zoom > 0.0f) ? manifest.view.zoom : 1.0f;
+        doc.angle = manifest.view.angle;
+        doc.pan_x = manifest.view.pan[0];
+        doc.pan_y = manifest.view.pan[1];
+        doc.viewport_initialized = true;
+        if (is_recovery) {
+            doc.is_dirty = true;
+        }
+
+        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size()) && &doc == &app_documents[active_doc_idx]) {
+            restore_active_doc_state(active_doc_idx, false);
+            if (control_block) {
+                control_block->view_zoom = doc.zoom;
+                control_block->view_angle = doc.angle;
+                control_block->view_raw_angle = doc.angle;
+                control_block->view_pan[0] = static_cast<int32_t>(std::round(doc.pan_x));
+                control_block->view_pan[1] = static_cast<int32_t>(std::round(doc.pan_y));
+                uint32_t flags = 0;
+                if (manifest.view.lock_zoom) flags |= VIEW_FLAG_LOCK_ZOOM;
+                if (manifest.view.lock_rot)  flags |= VIEW_FLAG_LOCK_ROT;
+                if (manifest.view.lock_pan)  flags |= VIEW_FLAG_LOCK_PAN;
+                constexpr uint32_t kProjectLockMask = VIEW_FLAG_LOCK_ZOOM | VIEW_FLAG_LOCK_ROT | VIEW_FLAG_LOCK_PAN;
+                ipc_update_view_flags(&control_block->view_interaction_flags, kProjectLockMask, flags);
+                control_block->view_transform_version++;
+                viewport.sync_from_block(control_block);
+                last_synced_xform_ver = control_block->view_transform_version;
+            }
+            sync_tabs_to_ui();
+        }
+    };
+
+    auto open_project_path_as_tab = [&](const std::wstring &proj_src_path, std::wstring *out_err = nullptr) -> bool {
+        int existing_proj_idx = find_open_doc_by_path(proj_src_path);
+        if (existing_proj_idx >= 0) {
+            if (active_doc_idx != existing_proj_idx) {
+                save_active_doc_state(active_doc_idx);
+                active_doc_idx = existing_proj_idx;
+                restore_active_doc_state(active_doc_idx, false);
+                custom_ui.select_tab(active_doc_idx);
+                sync_tabs_to_ui();
+            }
+            return true;
+        }
+
+        uint32_t alloc_id = next_doc_id++;
+        fs::path ws_dir = get_workspace_root();
+        fs::path proj_ws = ws_dir.empty() ? fs::path() : (ws_dir / doc_stage_dir_key(alloc_id));
+        std::error_code ec;
+        if (!proj_ws.empty()) {
+            fs::remove_all(proj_ws, ec);
+            fs::create_directories(proj_ws, ec);
+        }
+
+        std::wstring out_img_path, out_preset_path, load_err;
+        project_file::ProjectManifest manifest;
+        std::vector<project_file::SerializedLayerEntry> out_layers;
+        project_file::ExtraProjectState out_extra;
+        if (!project_file::load_project_v2(proj_src_path, proj_ws.wstring(), out_img_path, out_preset_path, manifest, out_layers, load_err, &out_extra)) {
+            remove_doc_workspace_dir(doc_stage_dir_key(alloc_id));
+            std::wstring msg = L"Failed to load project: " + load_err;
+            set_host_status(control_block, msg);
+            custom_ui.set_status_message(wide_to_utf8(msg), true, 6.0f);
+            if (out_err) *out_err = msg;
+            return false;
+        }
+
+        LoadedImage new_preview;
+        if (!ImageLoader::load_from_file(gfx.get_device(), out_img_path.c_str(), new_preview)) {
+            remove_doc_workspace_dir(doc_stage_dir_key(alloc_id));
+            std::wstring msg = !new_preview.error_msg.empty()
+                ? new_preview.error_msg
+                : (L"Project error: failed to decode image inside " + fs::path(proj_src_path).filename().wstring());
+            set_host_status(control_block, msg);
+            custom_ui.set_status_message(wide_to_utf8(msg), true, 6.0f);
+            if (out_err) *out_err = msg;
+            return false;
+        }
+
+        add_or_open_document(out_img_path, std::move(new_preview), true, alloc_id, proj_src_path);
+        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+            auto &doc = app_documents[active_doc_idx];
+            std::error_code abs_ec;
+            fs::path abs_proj = fs::absolute(proj_src_path, abs_ec);
+            doc.project_path = abs_ec ? proj_src_path : abs_proj.wstring();
+            apply_loaded_project_state(doc, manifest, out_layers, out_preset_path, out_extra, false);
+        }
+
+        if (control_block) {
+            wcsncpy_s(control_block->preview_path, kMaxPathW, out_img_path.c_str(), _TRUNCATE);
+            std::error_code abs_ec;
+            fs::path abs_proj = fs::absolute(proj_src_path, abs_ec);
+            const std::wstring abs_proj_str = abs_ec ? proj_src_path : abs_proj.wstring();
+            wcsncpy_s(control_block->active_project_path, kMaxPathW, abs_proj_str.c_str(), _TRUNCATE);
+            control_block->project_dirty = 0;
+            control_block->active_project_version++;
+
+            std::error_code p_ec;
+            if (control_block->export_state == ExportState::Idle && !out_preset_path.empty() && fs::exists(out_preset_path, p_ec)) {
+                fs::path abs_preset = fs::absolute(out_preset_path, abs_ec);
+                const std::wstring abs_preset_str = abs_ec ? out_preset_path : abs_preset.wstring();
+                wcsncpy_s(control_block->requested_preset_path, kMaxPathW, abs_preset_str.c_str(), _TRUNCATE);
+                control_block->requested_preset_version++;
+            }
+        }
+
+        std::wstring depth_info = active_image.has_depth ? (L" [Depth Active, F=" + std::to_wstring(static_cast<int>(active_image.far_plane)) + L"]") : L" [2D]";
+        set_host_status(control_block, L"Loaded Project: " + display_image_name + depth_info);
+        update_window_title(L"ShaderLab - " + display_image_name);
+        return true;
+    };
+
     bool running = true;
     const float idle_color[4] = { 0.06f, 0.06f, 0.08f, 1.0f };
     auto last_time = std::chrono::steady_clock::now();
+    auto last_activity_tp = last_time;
+    bool idle_can_wait = false;
+    bool device_lost_latched = false;
+    uint32_t last_compiled_fx_w = 0;
+    uint32_t last_compiled_fx_h = 0;
+    bool export_resized_swapchain = false;
+    bool export_is_standalone_static = false;
+
+    auto any_effect_list_has_temporal = [&](const std::vector<ShaderLabEffect> &list) -> bool {
+        for (const auto &fx : list) {
+            if (fx.enabled && is_shader_file_temporal(fx)) return true;
+        }
+        return false;
+    };
+
+    auto has_temporal_or_uncompiled_fx = [&](bool *out_uncompiled = nullptr) -> bool {
+        if (out_uncompiled) *out_uncompiled = false;
+        if (custom_ui.is_master_bypass_active()) return false;
+        auto check_list = [&](const std::vector<ShaderLabEffect> &list) -> bool {
+            for (const auto &fx : list) {
+                if (!fx.enabled) continue;
+                if (!fx.file_path.empty() && fx.file_path.rfind("builtin", 0) != 0) {
+                    if (!pipeline.has_runtime(fx.file_path) && pipeline.get_compile_error(fx.file_path).empty()) {
+                        if (out_uncompiled) *out_uncompiled = true;
+                    }
+                }
+                if (is_shader_file_temporal(fx)) return true;
+            }
+            return false;
+        };
+        if (check_list(custom_ui.get_effects())) return true;
+        if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+            for (const auto &L : app_documents[active_doc_idx].layer_stack.layers) {
+                if (L.visible && check_list(L.effects)) return true;
+            }
+        }
+        return false;
+    };
+
+    auto ensure_fx_list_compiled = [&](const std::vector<ShaderLabEffect> &list, uint32_t w, uint32_t h) {
+        if (w == 0 || h == 0) return;
+        for (const auto &fx : list) {
+            if (!fx.enabled || fx.file_path.empty() || fx.file_path.rfind("builtin", 0) == 0) continue;
+            if (pipeline.has_runtime(fx.file_path) && last_compiled_fx_w == w && last_compiled_fx_h == h) continue;
+            if (!pipeline.get_compile_error(fx.file_path).empty()) continue;
+            std::error_code ec;
+            fs::path fp(fx.file_path);
+            if (fs::exists(fp, ec)) {
+                ShaderLabEffect tmp_fx;
+                std::string cerr;
+                pipeline.load_and_compile_shader(gfx.get_device(), fp, w, h, tmp_fx, cerr);
+            }
+        }
+    };
+
+    auto is_standalone_static_export_ready = [&]() -> bool {
+        if (control_block && control_block->addon_heartbeat > 0) return false;
+        if (!shaderlab::ReShadeAddonHost::get().get_loaded_addons().empty()) return false;
+        if (custom_ui.is_master_bypass_active()) return true;
+        if (any_effect_list_has_temporal(custom_ui.get_effects())) return false;
+        if (export_use_active_doc && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+            for (const auto &L : app_documents[active_doc_idx].layer_stack.layers) {
+                if (L.visible && any_effect_list_has_temporal(L.effects)) return false;
+            }
+        }
+        return true;
+    };
 
     while (running) {
+        if (device_lost_latched || idle_can_wait) {
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, device_lost_latched ? 100u : 16u, QS_ALLINPUT);
+        }
         {
             std::vector<ShaderLabEffect> batch;
             {
@@ -2047,16 +2680,20 @@ static int run_app(int argc, wchar_t **argv) {
             if (control_block->export_state == ExportState::Idle && control_block->view_transform_version != last_synced_xform_ver) {
                 last_synced_xform_ver = control_block->view_transform_version;
                 viewport.sync_from_block(control_block);
+                last_activity_tp = std::chrono::steady_clock::now();
             }
             static uint32_t s_last_synced_ba_ver = 0;
             if (control_block->before_after_version != s_last_synced_ba_ver) {
                 s_last_synced_ba_ver = control_block->before_after_version;
                 viewport.sync_from_block(control_block);
+                last_activity_tp = std::chrono::steady_clock::now();
             }
         }
 
         MSG msg = {};
+        bool had_win32_msg = false;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            had_win32_msg = true;
             if (msg.message == WM_QUIT) {
                 running = false;
                 break;
@@ -2071,6 +2708,9 @@ static int run_app(int argc, wchar_t **argv) {
         float dt = std::chrono::duration<float>(now - last_time).count();
         last_time = now;
         dt = (std::min)(dt, 0.1f); // cap dt so a hiccup doesnt send the fade animation flying
+        if (had_win32_msg) {
+            last_activity_tp = now;
+        }
 
         control_block->heartbeat++;
 
@@ -2086,6 +2726,7 @@ static int run_app(int argc, wchar_t **argv) {
             if (fg) GetWindowThreadProcessId(fg, &fg_pid);
             if (fg_pid == GetCurrentProcessId()) {
                 toggle_fullscreen_safe(gfx, control_block);
+                last_activity_tp = now;
             }
         }
         s_f11_prev = f11_down;
@@ -2116,6 +2757,7 @@ static int run_app(int argc, wchar_t **argv) {
         if (control_block->request_toggle_fullscreen != last_request_toggle_fullscreen) {
             last_request_toggle_fullscreen = control_block->request_toggle_fullscreen;
             toggle_fullscreen_safe(gfx, control_block);
+            last_activity_tp = now;
         }
 
         // process host-targeted mailbox commands from CLI / MCP / automation
@@ -2123,6 +2765,7 @@ static int run_app(int argc, wchar_t **argv) {
         static wchar_t s_pending_snapshot_path[kMaxPathW] = {};
 
         if (control_block->mailbox.seq_request != control_block->mailbox.seq_handled) {
+            last_activity_tp = now;
             uint32_t cmd = control_block->mailbox.cmd_id;
             if (cmd == static_cast<uint32_t>(IpcCmd::Snapshot)) {
                 // defer capture to end of frame so complete UI is drawn and buffer is not cleared by flip discard
@@ -2283,17 +2926,57 @@ static int run_app(int argc, wchar_t **argv) {
                 MemoryBarrier();
                 control_block->mailbox.seq_handled = control_block->mailbox.seq_request;
             } else if (cmd == static_cast<uint32_t>(IpcCmd::LoadImage)) {
-                if (wcslen(control_block->mailbox.path) > 0 && fs::exists(control_block->mailbox.path)) {
-                    wcsncpy_s(control_block->dropped_file_path, kMaxPathW, control_block->mailbox.path, _TRUNCATE);
-                    control_block->dropped_file_counter++;
-                    wcsncpy_s(control_block->preview_path, kMaxPathW, control_block->mailbox.path, _TRUNCATE);
-                    control_block->preview_counter++;
-                    control_block->mailbox.status = 1;
-                    swprintf_s(control_block->mailbox.response_text, L"Loaded: %s", control_block->mailbox.path);
+                std::error_code lec;
+                const wchar_t *req_p = control_block->mailbox.path;
+                if (wcslen(req_p) > 0 && fs::exists(req_p, lec)) {
+                    std::wstring req_w(req_p);
+                    bool ok = false;
+                    std::wstring load_err;
+                    if (project_file::is_project_file(req_w) || fs::path(req_w).extension() == L".autosave") {
+                        ok = open_project_path_as_tab(req_w, &load_err);
+                    } else if (is_erase_stage_path(req_w)) {
+                        LoadedImage new_preview;
+                        if (ImageLoader::load_from_file(gfx.get_device(), req_w.c_str(), new_preview)) {
+                            active_image = new_preview;
+                            if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                                app_documents[active_doc_idx].image = active_image;
+                                app_documents[active_doc_idx].is_dirty = true;
+                                update_doc_layer0_from_image(app_documents[active_doc_idx], active_image);
+                            }
+                            sync_tabs_to_ui();
+                            control_block->view_image_width = active_image.width;
+                            control_block->view_image_height = active_image.height;
+                            sync_depth_to_ipc();
+                            custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
+                            wcsncpy_s(control_block->preview_path, kMaxPathW, req_w.c_str(), _TRUNCATE);
+                            ok = true;
+                        } else {
+                            load_err = new_preview.error_msg;
+                        }
+                    } else {
+                        ok = open_image_path_as_tab(req_w, true);
+                        if (!ok) {
+                            load_err = control_block->host_status[0] != L'\0'
+                                ? std::wstring(control_block->host_status)
+                                : L"Failed to load image";
+                        }
+                    }
+
+                    if (ok) {
+                        control_block->preview_counter++;
+                        last_preview_counter = control_block->preview_counter;
+                        control_block->mailbox.status = 1;
+                        swprintf_s(control_block->mailbox.response_text, L"Loaded: %s", req_p);
+                    } else {
+                        if (load_err.empty()) load_err = L"Failed to load image";
+                        control_block->mailbox.status = -1;
+                        wcsncpy_s(control_block->mailbox.response_text, kMaxPathW, load_err.c_str(), _TRUNCATE);
+                    }
                 } else {
                     control_block->mailbox.status = -1;
                     swprintf_s(control_block->mailbox.response_text, L"File not found");
                 }
+                MemoryBarrier();
                 control_block->mailbox.seq_handled = control_block->mailbox.seq_request;
             } else if (cmd == static_cast<uint32_t>(IpcCmd::TriggerExport)) {
                 wcsncpy_s(control_block->export_output_path, kMaxPathW, control_block->mailbox.path, _TRUNCATE);
@@ -2311,6 +2994,7 @@ static int run_app(int argc, wchar_t **argv) {
         std::vector<std::wstring> dropped_files;
         int drop_x = 0, drop_y = 0;
         if (gfx.get_and_clear_dropped_files(dropped_files, drop_x, drop_y)) {
+            last_activity_tp = now;
             const bool has_active_doc = (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size()));
             const bool on_layers = custom_ui.is_point_in_layers_panel(static_cast<float>(drop_x), static_cast<float>(drop_y));
             for (const auto &dropped_file : dropped_files) {
@@ -2341,196 +3025,13 @@ static int run_app(int argc, wchar_t **argv) {
 
         // new preview image or project requested
         if (control_block->preview_counter != last_preview_counter) {
+            last_activity_tp = now;
             last_preview_counter = control_block->preview_counter;
-            if (wcslen(control_block->preview_path) > 0 && fs::exists(control_block->preview_path)) {
+            std::error_code p_ec;
+            if (wcslen(control_block->preview_path) > 0 && fs::exists(control_block->preview_path, p_ec)) {
                 if (project_file::is_project_file(control_block->preview_path) ||
                     fs::path(control_block->preview_path).extension() == L".autosave") {
-                    std::wstring proj_src_path = control_block->preview_path;
-                    int existing_proj_idx = find_open_doc_by_path(proj_src_path);
-                    if (existing_proj_idx >= 0) {
-                        if (active_doc_idx != existing_proj_idx) {
-                            save_active_doc_state(active_doc_idx);
-                            active_doc_idx = existing_proj_idx;
-                            restore_active_doc_state(active_doc_idx, false);
-                            custom_ui.select_tab(active_doc_idx);
-                            sync_tabs_to_ui();
-                        }
-                    } else {
-                        uint32_t alloc_id = next_doc_id++;
-                        fs::path ws_dir = get_workspace_root();
-                        fs::path proj_ws = ws_dir.empty() ? fs::path() : (ws_dir / doc_stage_dir_key(alloc_id));
-                        std::error_code ec;
-                        if (!proj_ws.empty()) {
-                            fs::remove_all(proj_ws, ec);
-                            fs::create_directories(proj_ws, ec);
-                        }
-
-                        std::wstring out_img_path, out_preset_path, load_err;
-                        project_file::ProjectManifest manifest;
-                        std::vector<project_file::SerializedLayerEntry> out_layers;
-                        project_file::ExtraProjectState out_extra;
-                        if (project_file::load_project_v2(proj_src_path, proj_ws.wstring(), out_img_path, out_preset_path, manifest, out_layers, load_err, &out_extra)) {
-                            LoadedImage new_preview;
-                            if (ImageLoader::load_from_file(gfx.get_device(), out_img_path.c_str(), new_preview)) {
-                                add_or_open_document(out_img_path, std::move(new_preview), true, alloc_id, proj_src_path);
-                                if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
-                                    auto &doc = app_documents[active_doc_idx];
-                                    doc.project_path = fs::absolute(proj_src_path).wstring();
-                                    if (!out_layers.empty()) {
-                                        doc.layer_stack.clear();
-                                        doc.layer_stack.doc_width = manifest.image_width > 0 ? manifest.image_width : doc.image.width;
-                                        doc.layer_stack.doc_height = manifest.image_height > 0 ? manifest.image_height : doc.image.height;
-                                        for (const auto &se : out_layers) {
-                                            DocumentLayer dl;
-                                            dl.id = se.id > 0 ? se.id : doc.layer_stack.next_layer_id++;
-                                            if (se.id >= doc.layer_stack.next_layer_id) doc.layer_stack.next_layer_id = se.id + 1;
-                                            dl.name = se.name;
-                                            dl.visible = se.visible;
-                                            dl.blend_mode = static_cast<gui::BlendMode>(std::clamp(se.blend_mode, 0, static_cast<int>(gui::BlendMode::Count) - 1));
-                                            dl.opacity = se.opacity;
-                                            dl.fill_opacity = se.fill_opacity;
-                                            dl.offset_x = se.offset_x;
-                                            dl.offset_y = se.offset_y;
-                                            dl.rotation_deg = se.rotation_deg;
-                                            dl.scale_x = se.scale_x;
-                                            dl.scale_y = se.scale_y;
-                                            dl.lock_alpha = se.lock_alpha;
-                                            dl.lock_pixels = se.lock_pixels;
-                                            dl.lock_position = se.lock_position;
-                                            dl.is_text_layer = (se.type == 1);
-                                            if (!se.effects_ini.empty()) {
-                                                dl.effects = default_effects;
-                                                for (auto &efx : dl.effects) efx.enabled = false;
-                                                std::vector<uint8_t> ini_bytes(se.effects_ini.begin(), se.effects_ini.end());
-                                                lifecycle_ops::deserialize_effects_from_preset_ini(ini_bytes, dl.effects);
-                                            }
-                                            if (!se.png_bytes.empty()) {
-                                                lifecycle_ops::decode_png_bytes_to_rgba(se.png_bytes, dl.rgba_pixels, dl.width, dl.height);
-                                            }
-                                            if (dl.width == 0 || dl.height == 0) {
-                                                dl.width = se.width > 0 ? se.width : doc.layer_stack.doc_width;
-                                                dl.height = se.height > 0 ? se.height : doc.layer_stack.doc_height;
-                                                dl.rgba_pixels.assign(static_cast<size_t>(dl.width) * dl.height * 4, 0);
-                                            }
-                                            if (dl.is_text_layer) {
-                                                dl.text_content = utf8_to_wide(se.text_utf8);
-                                                dl.font_family = utf8_to_wide(se.font_family);
-                                                dl.font_size = se.font_size;
-                                                for (int c = 0; c < 4; ++c) {
-                                                    dl.text_color[c] = se.text_color[c];
-                                                    dl.stroke_color[c] = se.stroke_color[c];
-                                                    dl.shadow_color[c] = se.shadow_color[c];
-                                                }
-                                                dl.text_align = se.text_align;
-                                                dl.font_bold = se.font_bold;
-                                                dl.font_italic = se.font_italic;
-                                                dl.font_underline = se.font_underline;
-                                                dl.font_strikethrough = se.font_strikethrough;
-                                                dl.line_spacing = se.line_spacing;
-                                                dl.tracking = se.tracking;
-                                                dl.stroke_width = se.stroke_width;
-                                                dl.shadow_enabled = se.shadow_enabled;
-                                                dl.shadow_offset_x = se.shadow_offset_x;
-                                                dl.shadow_offset_y = se.shadow_offset_y;
-                                                dl.shadow_blur = se.shadow_blur;
-                                            }
-                                            dl.mark_dirty();
-                                            dl.sync_to_gpu(gfx.get_device(), gfx.get_context());
-                                            doc.layer_stack.layers.push_back(std::move(dl));
-                                        }
-                                        if (!doc.layer_stack.layers.empty()) {
-                                            doc.layer_stack.active_index = std::clamp(manifest.active_layer_index, 0, static_cast<int>(doc.layer_stack.layers.size()) - 1);
-                                        }
-                                        sync_active_text_layer_settings();
-                                    }
-                                    if (!out_preset_path.empty() && fs::exists(out_preset_path)) {
-                                        lifecycle_ops::load_preset_ini_file(out_preset_path, doc.effects);
-                                        custom_ui.set_effects(doc.effects);
-                                    }
-                                    doc.flip_horizontal = out_extra.flip_horizontal;
-                                    doc.flip_vertical = out_extra.flip_vertical;
-                                    doc.depth_invert = out_extra.depth_invert;
-                                    doc.master_bypass = out_extra.master_bypass;
-                                    custom_ui.get_horizon_state().flip_horizontal = doc.flip_horizontal;
-                                    custom_ui.get_horizon_state().flip_vertical = doc.flip_vertical;
-                                    custom_ui.set_depth_invert(doc.depth_invert);
-                                    custom_ui.set_master_bypass(doc.master_bypass);
-                                    if (!out_extra.erase_mask.empty() || !out_extra.erase_stages.empty()) {
-                                        doc.erase_state.mask = std::move(out_extra.erase_mask);
-                                        doc.erase_state.mask_w = out_extra.erase_mask_w;
-                                        doc.erase_state.mask_h = out_extra.erase_mask_h;
-                                        doc.erase_state.mask_white_px = 0;
-                                        for (uint8_t px : doc.erase_state.mask) {
-                                            if (px > 0) doc.erase_state.mask_white_px++;
-                                        }
-                                        doc.erase_state.stages.clear();
-                                        for (const auto &se : out_extra.erase_stages) {
-                                            doc.erase_state.stages.push_back({ se.img_path, se.sidecar_path });
-                                        }
-                                        doc.erase_state.stage_idx = out_extra.erase_stage_idx;
-                                        doc.erase_state.base_img = out_extra.erase_base_img;
-                                        EraseTool::get().restore_document_state(doc.erase_state, gfx.get_device());
-                                        doc.erase_step = static_cast<uint32_t>(doc.erase_state.stage_idx);
-                                        doc.erase_count = doc.erase_state.stages.empty() ? 0u : static_cast<uint32_t>(doc.erase_state.stages.size() - 1);
-                                    }
-                                }
-                                if (manifest.depth.has_depth && manifest.depth.far_plane > 0.0f) {
-                                    active_image.far_plane = manifest.depth.far_plane;
-                                    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
-                                        app_documents[active_doc_idx].image.far_plane = manifest.depth.far_plane;
-                                        app_documents[active_doc_idx].image.has_depth = true;
-                                    }
-                                }
-                                control_block->view_image_width = active_image.width;
-                                control_block->view_image_height = active_image.height;
-                                sync_depth_to_ipc();
-                                custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
-                                sync_tabs_to_ui();
-
-                                // restore camera transform and interaction locks
-                                control_block->view_zoom = manifest.view.zoom > 0.0f ? manifest.view.zoom : 1.0f;
-                                control_block->view_angle = manifest.view.angle;
-                                control_block->view_raw_angle = manifest.view.angle;
-                                control_block->view_pan[0] = static_cast<int32_t>(std::round(manifest.view.pan[0]));
-                                control_block->view_pan[1] = static_cast<int32_t>(std::round(manifest.view.pan[1]));
-
-                                uint32_t flags = 0;
-                                if (manifest.view.lock_zoom) flags |= VIEW_FLAG_LOCK_ZOOM;
-                                if (manifest.view.lock_rot)  flags |= VIEW_FLAG_LOCK_ROT;
-                                if (manifest.view.lock_pan)  flags |= VIEW_FLAG_LOCK_PAN;
-                                constexpr uint32_t kProjectLockMask = VIEW_FLAG_LOCK_ZOOM | VIEW_FLAG_LOCK_ROT | VIEW_FLAG_LOCK_PAN;
-                                ipc_update_view_flags(&control_block->view_interaction_flags, kProjectLockMask, flags);
-                                control_block->view_transform_version++;
-                                viewport.sync_from_block(control_block);
-
-                                // update preview_path to point to the extracted working image
-                                wcsncpy_s(control_block->preview_path, kMaxPathW, out_img_path.c_str(), _TRUNCATE);
-
-                                // track active project path so Ctrl+S saves directly to this project
-                                fs::path abs_proj = fs::absolute(proj_src_path);
-                                wcsncpy_s(control_block->active_project_path, kMaxPathW, abs_proj.wstring().c_str(), _TRUNCATE);
-                                control_block->project_dirty = 0;
-                                control_block->active_project_version++;
-
-                                // restore reshade preset if present
-                                if (control_block->export_state == ExportState::Idle && !out_preset_path.empty() && fs::exists(out_preset_path)) {
-                                    fs::path abs_preset = fs::absolute(out_preset_path);
-                                    wcsncpy_s(control_block->requested_preset_path, kMaxPathW, abs_preset.wstring().c_str(), _TRUNCATE);
-                                    control_block->requested_preset_version++;
-                                }
-
-                                std::wstring depth_info = active_image.has_depth ? (L" [Depth Active, F=" + std::to_wstring(static_cast<int>(active_image.far_plane)) + L"]") : L" [2D]";
-                                set_host_status(control_block, L"Loaded Project: " + display_image_name + depth_info);
-                                update_window_title(L"ShaderLab - " + display_image_name);
-                            } else {
-                                remove_doc_workspace_dir(doc_stage_dir_key(alloc_id));
-                                set_host_status(control_block, L"Project error: failed to decode image inside " + fs::path(proj_src_path).filename().wstring());
-                            }
-                        } else {
-                            remove_doc_workspace_dir(doc_stage_dir_key(alloc_id));
-                            set_host_status(control_block, L"Failed to load project: " + load_err);
-                        }
-                    }
+                    open_project_path_as_tab(control_block->preview_path);
                 } else if (is_erase_stage_path(control_block->preview_path)) {
                     LoadedImage new_preview;
                     if (ImageLoader::load_from_file(gfx.get_device(), control_block->preview_path, new_preview)) {
@@ -2545,6 +3046,9 @@ static int run_app(int argc, wchar_t **argv) {
                         control_block->view_image_height = active_image.height;
                         sync_depth_to_ipc();
                         custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
+                    } else if (!new_preview.error_msg.empty()) {
+                        set_host_status(control_block, new_preview.error_msg);
+                        custom_ui.set_status_message(wide_to_utf8(new_preview.error_msg), true, 6.0f);
                     }
                 } else {
                     std::wstring orig_source_path = control_block->preview_path;
@@ -2568,6 +3072,33 @@ static int run_app(int argc, wchar_t **argv) {
             }
         }
 
+        // Sync standalone effects_enabled & effects_compiling so `ctl status` reflects actual state
+        if (control_block && control_block->addon_heartbeat == 0) {
+            bool any_fx = false;
+            if (!custom_ui.is_master_bypass_active()) {
+                for (const auto &fx : custom_ui.get_effects()) {
+                    if (fx.enabled) { any_fx = true; break; }
+                }
+                if (!any_fx && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    for (const auto &L : app_documents[active_doc_idx].layer_stack.layers) {
+                        if (!L.visible) continue;
+                        for (const auto &fx : L.effects) {
+                            if (fx.enabled) { any_fx = true; break; }
+                        }
+                        if (any_fx) break;
+                    }
+                }
+            }
+            control_block->effects_enabled = any_fx ? 1u : 0u;
+            control_block->effects_compiling = async_shader_scan.active.load() ? 1u : 0u;
+        }
+
+        if (device_lost_latched && control_block && control_block->export_state != ExportState::Idle) {
+            control_block->export_error = IPC_ERR_WRITE_FAILED;
+            wcsncpy_s(control_block->export_status, kMaxPathW, L"Export aborted: GPU device lost", _TRUNCATE);
+            control_block->export_state = ExportState::Failed;
+        }
+
         sync_depth_to_ipc();
     custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
 
@@ -2578,6 +3109,7 @@ static int run_app(int argc, wchar_t **argv) {
         // export state machine
         switch (control_block->export_state) {
         case ExportState::Requested: {
+            last_activity_tp = now;
             export_capture_wait_frames = 0;
             export_loading_frames = 0;
             last_export_tick = std::chrono::steady_clock::now();
@@ -2601,12 +3133,16 @@ static int run_app(int argc, wchar_t **argv) {
                 }
             }
             if (!export_use_active_doc) {
-                if (!ImageLoader::load_from_file(gfx.get_device(), control_block->export_input_path, active_image)) {
-                    control_block->export_error = IPC_ERR_LOAD_FAILED;
+                LoadedImage loaded_exp;
+                if (!ImageLoader::load_from_file(gfx.get_device(), control_block->export_input_path, loaded_exp)) {
+                    control_block->export_error = loaded_exp.error_code ? static_cast<uint32_t>(loaded_exp.error_code) : IPC_ERR_LOAD_FAILED;
+                    std::wstring err_w = !loaded_exp.error_msg.empty() ? loaded_exp.error_msg : L"Export failed: could not load image";
+                    wcsncpy_s(control_block->export_status, kMaxPathW, err_w.c_str(), _TRUNCATE);
                     control_block->export_state = ExportState::Failed;
-                    set_host_status(control_block, L"Export failed: could not load image");
+                    set_host_status(control_block, err_w);
                     break;
                 }
+                active_image = std::move(loaded_exp);
             }
 
             viewport.set_locked(true);
@@ -2627,17 +3163,33 @@ static int run_app(int argc, wchar_t **argv) {
                 export_canvas_h = active_image.height;
             }
 
-            if (!gfx.resize_buffers(export_canvas_w, export_canvas_h)) {
-                control_block->export_error = IPC_ERR_RESIZE_FAILED;
+            if (export_canvas_w == 0 || export_canvas_h == 0 || export_canvas_w > 16384 || export_canvas_h > 16384) {
+                control_block->export_error = IPC_ERR_IMAGE_TOO_LARGE;
+                std::wstring err_w = L"Export failed: canvas (" + std::to_wstring(export_canvas_w) + L"x" + std::to_wstring(export_canvas_h) + L") exceeds 16384px limit";
+                wcsncpy_s(control_block->export_status, kMaxPathW, err_w.c_str(), _TRUNCATE);
                 control_block->export_state = ExportState::Failed;
                 gfx.set_processing_image(false);
                 viewport.set_locked(false);
-                set_host_status(control_block, L"Export failed: swap chain resize failed");
+                set_host_status(control_block, err_w);
                 break;
             }
 
+            export_is_standalone_static = is_standalone_static_export_ready();
+            export_resized_swapchain = !export_is_standalone_static;
+            if (export_resized_swapchain) {
+                if (!gfx.resize_buffers(export_canvas_w, export_canvas_h)) {
+                    control_block->export_error = IPC_ERR_RESIZE_FAILED;
+                    wcsncpy_s(control_block->export_status, kMaxPathW, L"Export failed: swap chain resize failed", _TRUNCATE);
+                    control_block->export_state = ExportState::Failed;
+                    gfx.set_processing_image(false);
+                    viewport.set_locked(false);
+                    set_host_status(control_block, L"Export failed: swap chain resize failed");
+                    break;
+                }
+            }
+
             sync_depth_to_ipc();
-    custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
+            custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
 
             if ((control_block->export_flags & EXPORT_FLAG_AUTO_CONVERGE) != 0) {
                 settle_cap = 1800u; // 30s safety timeout for Smart Settle (ignores user settle time)
@@ -2655,11 +3207,18 @@ static int run_app(int argc, wchar_t **argv) {
             flush_frames_remaining = 0;
             settle_detector.reset();
 
-            // stay in loading: next loop iterations present warmup frames so reshade and
-            // the d3d pipeline settle before convergence and rendering begin
+            if (export_is_standalone_static) {
+                control_block->export_state = ExportState::Capturing;
+            }
             break;
         }
         case ExportState::Rendering: {
+            last_activity_tp = now;
+            if (export_is_standalone_static) {
+                control_block->export_converged = 1;
+                control_block->export_state = ExportState::Capturing;
+                break;
+            }
             gfx.set_depth_render_target();
             gfx.clear_depth_canvas(1.0f);
             if (active_image.has_depth && active_image.depth_srv) {
@@ -2711,10 +3270,9 @@ static int run_app(int argc, wchar_t **argv) {
                 blit.render(gfx.get_context(), render_srv);
             }
 
-            // vsync=1 so temporal shaders (RTGI, DoF, bloom) get accurate ~16.6ms deltas
-            gfx.present(1, 0);
-
             bool unsynced = (control_block->export_flags & EXPORT_FLAG_UNSYNCED) != 0;
+            gfx.present(unsynced ? 0u : 1u, 0);
+
             if (!unsynced) {
                 auto now_export = std::chrono::steady_clock::now();
                 auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now_export - last_export_tick).count();
@@ -2782,27 +3340,21 @@ static int run_app(int argc, wchar_t **argv) {
             break;
         }
         case ExportState::Capturing: {
+            last_activity_tp = now;
             wchar_t cap_title[256];
             swprintf_s(cap_title, L"ShaderLab - Capturing Native %ux%u...", export_canvas_w, export_canvas_h);
             update_window_title(cap_title);
 
-            gfx.set_depth_render_target();
-            gfx.clear_depth_canvas(1.0f);
-            if (active_image.has_depth && active_image.depth_srv) {
-                if (export_wysiwyg) {
-                    blit.render_depth_transformed(
-                        gfx.get_context(),
-                        active_image.depth_srv.Get(),
-                        viewport.get_transform(),
-                        static_cast<float>(export_canvas_w),
-                        static_cast<float>(export_canvas_h),
-                        static_cast<float>(active_image.width),
-                        static_cast<float>(active_image.height),
-                        active_image.far_plane
-                    );
-                } else {
-                    blit.render_depth(gfx.get_context(), active_image.depth_srv.Get(), active_image.far_plane);
+            if (export_use_active_doc && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size()) && !custom_ui.is_master_bypass_active()) {
+                auto &adoc = app_documents[active_doc_idx];
+                const uint32_t dw = adoc.layer_stack.doc_width > 0 ? adoc.layer_stack.doc_width : adoc.image.width;
+                const uint32_t dh = adoc.layer_stack.doc_height > 0 ? adoc.layer_stack.doc_height : adoc.image.height;
+                for (const auto &L : adoc.layer_stack.layers) {
+                    if (L.visible) ensure_fx_list_compiled(L.effects, L.width, L.height);
                 }
+                ensure_fx_list_compiled(custom_ui.get_effects(), dw, dh);
+            } else if (!export_use_active_doc && !custom_ui.is_master_bypass_active()) {
+                ensure_fx_list_compiled(custom_ui.get_effects(), active_image.width, active_image.height);
             }
 
             ID3D11ShaderResourceView *capture_srv = active_image.srv.Get();
@@ -2810,124 +3362,254 @@ static int run_app(int argc, wchar_t **argv) {
                 if (auto *comp_srv = render_doc_composite_srv(app_documents[active_doc_idx], 1.0f / 60.0f)) {
                     capture_srv = comp_srv;
                 }
+            } else if (capture_srv && !custom_ui.is_master_bypass_active()) {
+                bool any_enabled = false;
+                for (const auto &fx : custom_ui.get_effects()) {
+                    if (fx.enabled) { any_enabled = true; break; }
+                }
+                if (any_enabled) {
+                    capture_srv = pipeline.process(
+                        gfx.get_context(),
+                        capture_srv,
+                        active_image.width,
+                        active_image.height,
+                        custom_ui.get_effects(),
+                        active_image.has_depth ? active_image.depth_srv.Get() : nullptr,
+                        1.0f / 60.0f
+                    );
+                }
             }
 
-            gfx.set_render_target();
-            gfx.clear(idle_color);
-
-            if (export_wysiwyg) {
-                blit.render_transformed(
-                    gfx.get_context(),
-                    capture_srv,
-                    viewport.get_transform(),
-                    static_cast<float>(export_canvas_w),
-                    static_cast<float>(export_canvas_h),
-                    static_cast<float>(active_image.width),
-                    static_cast<float>(active_image.height)
-                );
-            } else {
-                blit.render(gfx.get_context(), capture_srv);
-            }
-
-            export_capture_wait_frames++;
-
-            if (control_block->export_state == ExportState::Capturing) {
-                    bool ok = BackbufferDump::capture_to_file(gfx, control_block->export_output_path, export_canvas_w, export_canvas_h);
-                    if (ok) {
-                        bool req_embed = (control_block->export_flags & EXPORT_FLAG_EMBED_DEPTH) != 0;
-                        bool req_sidecar = (control_block->export_flags & EXPORT_FLAG_DEPTH_SIDECAR) != 0;
-                        if ((req_embed || req_sidecar) && active_image.has_depth && !active_image.depth_pixels.empty()) {
-                            std::string out_utf8 = wide_to_utf8(control_block->export_output_path);
-                            std::string ext = std::filesystem::path(control_block->export_output_path).extension().string();
-                            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
-                            bool is_png = (ext == ".png");
-                            if (!is_png && req_embed) {
-                                req_sidecar = true; // non-PNG fallback
-                            }
-                            if (is_png && req_embed) {
-                                DepthMapHeader c_hdr = {};
-                                c_hdr.magic = kDepthMagicSLD1;
-                                c_hdr.version = kDepthVersion1;
-                                c_hdr.encoding = 0;
-                                c_hdr.width = active_image.depth_width;
-                                c_hdr.height = active_image.depth_height;
-                                c_hdr.flags = kDepthFlagValid;
-                                c_hdr.near_plane = 1.0f;
-                                c_hdr.far_plane = active_image.far_plane;
-                                c_hdr.raw_byte_size = static_cast<uint32_t>(active_image.depth_pixels.size() * sizeof(float));
-                                c_hdr.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::system_clock::now().time_since_epoch()).count());
-                                strcpy_s(c_hdr.game_name, "ShaderLab");
-                                std::string inj_err;
-                                depth_chunk::inject_sldp(out_utf8, c_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), inj_err);
-                            }
-                            if (req_sidecar) {
-                                std::filesystem::path sidecar_p(control_block->export_output_path);
-                                sidecar_p.replace_extension(".sldepth");
-                                SidecarDepthHeader s_hdr = {};
-                                s_hdr.magic = kSidecarMagic;
-                                s_hdr.version = kSidecarVersion;
-                                s_hdr.encoding = 0;
-                                s_hdr.width = active_image.depth_width;
-                                s_hdr.height = active_image.depth_height;
-                                s_hdr.flags = kSidecarFlagValid;
-                                s_hdr.far_plane_used = active_image.far_plane;
-                                s_hdr.raw_byte_size = static_cast<uint32_t>(active_image.depth_pixels.size() * sizeof(float));
-                                s_hdr.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::system_clock::now().time_since_epoch()).count());
-                                strcpy_s(s_hdr.game_name, "ShaderLab");
-                                std::string side_err;
-                                depth_file::write_sidecar(wide_to_utf8(sidecar_p.wstring().c_str()), s_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), side_err);
-                            }
-                        } else {
-                            // clean up stale sidecar if depth was disabled
-                            std::filesystem::path sidecar_p(control_block->export_output_path);
-                            sidecar_p.replace_extension(".sldepth");
-                            if (std::filesystem::exists(sidecar_p)) {
-                                std::error_code ec;
-                                std::filesystem::remove(sidecar_p, ec);
-                            }
+            bool ok = false;
+            if (!export_resized_swapchain) {
+                const bool is_identity_xform = !export_wysiwyg ||
+                    (std::abs(export_transform.angle) < 0.01f &&
+                     std::abs(export_transform.zoom - 1.0f) < 0.001f &&
+                     std::abs(export_transform.pan_x) < 0.5f &&
+                     std::abs(export_transform.pan_y) < 0.5f &&
+                     export_canvas_w == active_image.width &&
+                     export_canvas_h == active_image.height);
+                bool can_save_srv_direct = false;
+                if (is_identity_xform && capture_srv) {
+                    ComPtr<ID3D11Resource> cap_res;
+                    capture_srv->GetResource(&cap_res);
+                    ComPtr<ID3D11Texture2D> cap_tex;
+                    if (SUCCEEDED(cap_res.As(&cap_tex)) && cap_tex) {
+                        D3D11_TEXTURE2D_DESC cdesc = {};
+                        cap_tex->GetDesc(&cdesc);
+                        if (cdesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+                            cdesc.Width == export_canvas_w && cdesc.Height == export_canvas_h) {
+                            can_save_srv_direct = true;
                         }
-                        control_block->export_error = IPC_OK;
-                        std::wstring status_msg = L"Export complete: " + std::filesystem::path(control_block->export_output_path).filename().wstring();
-                        wcsncpy_s(control_block->export_status, kMaxPathW, status_msg.c_str(), _TRUNCATE);
-                        control_block->export_state = ExportState::Done;
-                    } else {
-                        control_block->export_error = IPC_ERR_WRITE_FAILED;
-                        wcsncpy_s(control_block->export_status, kMaxPathW, L"Export failed (file write error)", _TRUNCATE);
-                        control_block->export_state = ExportState::Failed;
                     }
-                    export_capture_wait_frames = 0;
+                }
+                if (can_save_srv_direct) {
+                    ok = BackbufferDump::save_srv_to_file(
+                        gfx.get_device(), gfx.get_context(), capture_srv, control_block->export_output_path, false);
+                } else if (capture_srv) {
+                    D3D11_TEXTURE2D_DESC odesc = {};
+                    odesc.Width = export_canvas_w;
+                    odesc.Height = export_canvas_h;
+                    odesc.MipLevels = 1;
+                    odesc.ArraySize = 1;
+                    odesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    odesc.SampleDesc.Count = 1;
+                    odesc.Usage = D3D11_USAGE_DEFAULT;
+                    odesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                    ComPtr<ID3D11Texture2D> off_tex;
+                    ComPtr<ID3D11RenderTargetView> off_rtv;
+                    if (SUCCEEDED(gfx.get_device()->CreateTexture2D(&odesc, nullptr, &off_tex)) && off_tex &&
+                        SUCCEEDED(gfx.get_device()->CreateRenderTargetView(off_tex.Get(), nullptr, &off_rtv)) && off_rtv) {
+                        ID3D11RenderTargetView *rtvs[] = { off_rtv.Get() };
+                        gfx.get_context()->OMSetRenderTargets(1, rtvs, nullptr);
+                        gfx.get_context()->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+                        gfx.get_context()->RSSetState(nullptr);
+                        D3D11_VIEWPORT evp = { 0.0f, 0.0f, static_cast<float>(export_canvas_w), static_cast<float>(export_canvas_h), 0.0f, 1.0f };
+                        gfx.get_context()->RSSetViewports(1, &evp);
+                        gfx.get_context()->ClearRenderTargetView(off_rtv.Get(), idle_color);
+                        if (export_wysiwyg) {
+                            blit.render_transformed(
+                                gfx.get_context(),
+                                capture_srv,
+                                export_transform,
+                                static_cast<float>(export_canvas_w),
+                                static_cast<float>(export_canvas_h),
+                                static_cast<float>(active_image.width),
+                                static_cast<float>(active_image.height)
+                            );
+                        } else {
+                            blit.render(gfx.get_context(), capture_srv);
+                        }
+                        ID3D11RenderTargetView *null_rtv = nullptr;
+                        gfx.get_context()->OMSetRenderTargets(1, &null_rtv, nullptr);
+                        ok = BackbufferDump::save_texture_to_file(
+                            gfx.get_device(), gfx.get_context(), off_tex.Get(), control_block->export_output_path, false);
+                        gfx.set_render_target();
+                        gfx.reset_viewport();
+                    }
+                }
+            } else {
+                gfx.set_depth_render_target();
+                gfx.clear_depth_canvas(1.0f);
+                if (active_image.has_depth && active_image.depth_srv) {
+                    if (export_wysiwyg) {
+                        blit.render_depth_transformed(
+                            gfx.get_context(),
+                            active_image.depth_srv.Get(),
+                            viewport.get_transform(),
+                            static_cast<float>(export_canvas_w),
+                            static_cast<float>(export_canvas_h),
+                            static_cast<float>(active_image.width),
+                            static_cast<float>(active_image.height),
+                            active_image.far_plane
+                        );
+                    } else {
+                        blit.render_depth(gfx.get_context(), active_image.depth_srv.Get(), active_image.far_plane);
+                    }
                 }
 
-            gfx.present(1, 0);
+                gfx.set_render_target();
+                gfx.clear(idle_color);
+
+                if (export_wysiwyg) {
+                    blit.render_transformed(
+                        gfx.get_context(),
+                        capture_srv,
+                        viewport.get_transform(),
+                        static_cast<float>(export_canvas_w),
+                        static_cast<float>(export_canvas_h),
+                        static_cast<float>(active_image.width),
+                        static_cast<float>(active_image.height)
+                    );
+                } else {
+                    blit.render(gfx.get_context(), capture_srv);
+                }
+
+                export_capture_wait_frames++;
+                ok = BackbufferDump::capture_to_file(gfx, control_block->export_output_path, export_canvas_w, export_canvas_h);
+            }
+
+            if (ok) {
+                bool req_embed = (control_block->export_flags & EXPORT_FLAG_EMBED_DEPTH) != 0;
+                bool req_sidecar = (control_block->export_flags & EXPORT_FLAG_DEPTH_SIDECAR) != 0;
+                bool depth_write_ok = true;
+                std::string depth_err;
+                if ((req_embed || req_sidecar) && active_image.has_depth && !active_image.depth_pixels.empty()) {
+                    std::string out_utf8 = wide_to_utf8(control_block->export_output_path);
+                    std::string ext = std::filesystem::path(control_block->export_output_path).extension().string();
+                    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+                    bool is_png = (ext == ".png");
+                    if (!is_png && req_embed) {
+                        req_sidecar = true; // non-PNG fallback
+                    }
+                    if (is_png && req_embed) {
+                        DepthMapHeader c_hdr = {};
+                        c_hdr.magic = kDepthMagicSLD1;
+                        c_hdr.version = kDepthVersion1;
+                        c_hdr.encoding = 0;
+                        c_hdr.width = active_image.depth_width;
+                        c_hdr.height = active_image.depth_height;
+                        c_hdr.flags = kDepthFlagValid;
+                        c_hdr.near_plane = 1.0f;
+                        c_hdr.far_plane = active_image.far_plane;
+                        c_hdr.raw_byte_size = static_cast<uint32_t>(active_image.depth_pixels.size() * sizeof(float));
+                        c_hdr.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count());
+                        strcpy_s(c_hdr.game_name, "ShaderLab");
+                        std::string inj_err;
+                        if (!depth_chunk::inject_sldp(out_utf8, c_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), inj_err)) {
+                            depth_write_ok = false;
+                            depth_err = inj_err.empty() ? "Failed to embed depth chunk" : inj_err;
+                            host_log::error("Export", "inject_sldp failed: " + depth_err);
+                        }
+                    }
+                    if (req_sidecar) {
+                        std::filesystem::path sidecar_p(control_block->export_output_path);
+                        sidecar_p.replace_extension(".sldepth");
+                        SidecarDepthHeader s_hdr = {};
+                        s_hdr.magic = kSidecarMagic;
+                        s_hdr.version = kSidecarVersion;
+                        s_hdr.encoding = 0;
+                        s_hdr.width = active_image.depth_width;
+                        s_hdr.height = active_image.depth_height;
+                        s_hdr.flags = kSidecarFlagValid;
+                        s_hdr.far_plane_used = active_image.far_plane;
+                        s_hdr.raw_byte_size = static_cast<uint32_t>(active_image.depth_pixels.size() * sizeof(float));
+                        s_hdr.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count());
+                        strcpy_s(s_hdr.game_name, "ShaderLab");
+                        std::string side_err;
+                        if (!depth_file::write_sidecar(wide_to_utf8(sidecar_p.wstring().c_str()), s_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), side_err)) {
+                            depth_write_ok = false;
+                            if (depth_err.empty()) depth_err = side_err.empty() ? "Failed to write depth sidecar" : side_err;
+                            host_log::error("Export", "write_sidecar failed: " + side_err);
+                        }
+                    }
+                }
+                if (!depth_write_ok) {
+                    control_block->export_error = IPC_ERR_WRITE_FAILED;
+                    std::wstring dmsg = L"Export depth failed: " + utf8_to_wide(depth_err);
+                    wcsncpy_s(control_block->export_status, kMaxPathW, dmsg.c_str(), _TRUNCATE);
+                    set_host_status(control_block, dmsg);
+                    control_block->export_state = ExportState::Failed;
+                } else {
+                    control_block->export_error = IPC_OK;
+                    std::wstring status_msg = L"Export complete: " + std::filesystem::path(control_block->export_output_path).filename().wstring();
+                    wcsncpy_s(control_block->export_status, kMaxPathW, status_msg.c_str(), _TRUNCATE);
+                    control_block->export_state = ExportState::Done;
+                }
+            } else {
+                control_block->export_error = IPC_ERR_WRITE_FAILED;
+                wcsncpy_s(control_block->export_status, kMaxPathW, L"Export failed (file write error)", _TRUNCATE);
+                control_block->export_state = ExportState::Failed;
+            }
+            export_capture_wait_frames = 0;
+
+            if (export_resized_swapchain) {
+                gfx.present(1, 0);
+            }
             break;
         }
         case ExportState::Done:
         case ExportState::Failed: {
+            last_activity_tp = now;
             export_capture_wait_frames = 0;
             export_loading_frames = 0;
             if (control_block->export_state == ExportState::Done) {
                 update_window_title(L"ShaderLab - Export Complete!");
+                if (control_block->export_status[0] != L'\0') {
+                    custom_ui.set_status_message(wide_to_utf8(control_block->export_status), false, 4.0f);
+                }
             } else {
                 update_window_title(L"ShaderLab - Export Failed!");
+                std::wstring err_w = control_block->export_status[0] != L'\0'
+                    ? std::wstring(control_block->export_status)
+                    : (control_block->host_status[0] != L'\0' ? std::wstring(control_block->host_status) : L"Export failed");
+                custom_ui.set_status_message(wide_to_utf8(err_w), true, 6.0f);
             }
             viewport.set_locked(false);
             gfx.set_processing_image(false);
             settle_detector.release_resources();
             export_use_active_doc = false;
-            {
+            if (export_resized_swapchain) {
+                export_resized_swapchain = false;
                 RECT cr = {};
                 if (GetClientRect(gfx.get_hwnd(), &cr) && cr.right > cr.left && cr.bottom > cr.top) {
                     gfx.resize_buffers(static_cast<uint32_t>(cr.right - cr.left), static_cast<uint32_t>(cr.bottom - cr.top));
                 }
             }
+            export_is_standalone_static = false;
             control_block->export_state = ExportState::Idle;
             sync_depth_to_ipc();
-    custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
+            custom_ui.set_depth_status(active_image.has_depth, active_image.depth_width, active_image.depth_height, active_image.far_plane);
             break;
         }
         case ExportState::Loading: {
+            last_activity_tp = now;
+            if (export_is_standalone_static) {
+                control_block->export_state = ExportState::Capturing;
+                break;
+            }
             if (GetForegroundWindow() == gfx.get_hwnd() && (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0) {
                 control_block->export_error = IPC_ERR_CANCELLED;
                 wcsncpy_s(control_block->export_status, kMaxPathW, L"Export cancelled by user", _TRUNCATE);
@@ -2938,6 +3620,7 @@ static int run_app(int argc, wchar_t **argv) {
             export_loading_frames++;
             if (export_loading_frames > 300) {
                 control_block->export_error = IPC_ERR_TIMEOUT;
+                wcsncpy_s(control_block->export_status, kMaxPathW, L"Export failed: loading timed out", _TRUNCATE);
                 control_block->export_state = ExportState::Failed;
                 set_host_status(control_block, L"Export failed: loading timed out");
                 break;
@@ -3059,41 +3742,81 @@ static int run_app(int argc, wchar_t **argv) {
             }
 
             // before canvas (for un-erased comparison in before/after split)
-            bool ba_enabled = (control_block->view_interaction_flags & VIEW_FLAG_BEFORE_AFTER) != 0;
-            if (ba_enabled && original_image.srv && control_block->erase_history_step > 0 && !depth_peek) {
-                gfx.set_before_render_target();
-                gfx.clear_before_canvas(idle_color);
-                blit.render_transformed(
-                    gfx.get_context(),
-                    original_image.srv.Get(),
-                    viewport.get_transform(),
-                    static_cast<float>(gfx.get_render_width()),
-                    static_cast<float>(gfx.get_render_height()),
-                    static_cast<float>(original_image.width),
-                    static_cast<float>(original_image.height)
-                );
-                control_block->before_canvas_srv_ptr = reinterpret_cast<uint64_t>(gfx.get_before_canvas_srv());
-            } else {
-                control_block->before_canvas_srv_ptr = 0;
+            static bool s_prev_d_pressed = false;
+            if (is_d_pressed != s_prev_d_pressed) {
+                s_prev_d_pressed = is_d_pressed;
+                last_activity_tp = now;
             }
-
-            gfx.set_depth_render_target();
-            gfx.clear_depth_canvas(1.0f);
-            if (active_image.has_depth && active_image.depth_srv) {
-                blit.render_depth_transformed(
-                    gfx.get_context(),
-                    active_image.depth_srv.Get(),
-                    viewport.get_transform(),
-                    static_cast<float>(gfx.get_render_width()),
-                    static_cast<float>(gfx.get_render_height()),
-                    static_cast<float>(active_image.width),
-                    static_cast<float>(active_image.height),
-                    active_image.far_plane
-                );
+            bool uncompiled_fx = false;
+            bool temporal_fx = has_temporal_or_uncompiled_fx(&uncompiled_fx);
+            uint64_t now_tick_ms = GetTickCount64();
+            bool hud_fade_active = control_block &&
+                ((control_block->view_last_rotate_ms != 0 && now_tick_ms - control_block->view_last_rotate_ms < 2500) ||
+                 (control_block->view_last_zoom_ms != 0 && now_tick_ms - control_block->view_last_zoom_ms < 2500) ||
+                 (control_block->view_last_lock_ms != 0 && now_tick_ms - control_block->view_last_lock_ms < 2500));
+            bool mouse_btn_down = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                                  ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) ||
+                                  ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0);
+            if (s_pending_ipc_snapshot ||
+                (control_block && control_block->addon_heartbeat > 0) ||
+                !shaderlab::ReShadeAddonHost::get().get_loaded_addons().empty() ||
+                async_shader_scan.active.load() ||
+                DepthManager::get().is_processing() || DepthManager::get().is_downloading() ||
+                EraseTool::get().is_processing() || EraseTool::get().is_downloading() ||
+                UpscaleManager::get().is_running() || UpscaleManager::get().is_downloading() ||
+                s_was_depth_processing || s_was_erase_processing ||
+                prefs_save_pending ||
+                custom_ui.is_unsaved_exit_modal_open() ||
+                pending_tab_close.mode != PendingTabCloseMode::None ||
+                custom_ui.want_capture_keyboard() ||
+                custom_ui.get_active_tool() == CustomUI::ActiveTool::Text ||
+                viewport.is_panning() || viewport.is_capturing() ||
+                depth_peek ||
+                temporal_fx || uncompiled_fx ||
+                hud_fade_active || mouse_btn_down) {
+                last_activity_tp = now;
             }
+            const bool should_render_frame = !device_lost_latched &&
+                ((now - last_activity_tp) < std::chrono::milliseconds(500));
+            idle_can_wait = !should_render_frame && !device_lost_latched;
 
-            gfx.set_render_target();
-            gfx.clear(idle_color);
+            if (should_render_frame) {
+                bool ba_enabled = (control_block->view_interaction_flags & VIEW_FLAG_BEFORE_AFTER) != 0;
+                if (ba_enabled && original_image.srv && control_block->erase_history_step > 0 && !depth_peek) {
+                    gfx.set_before_render_target();
+                    gfx.clear_before_canvas(idle_color);
+                    blit.render_transformed(
+                        gfx.get_context(),
+                        original_image.srv.Get(),
+                        viewport.get_transform(),
+                        static_cast<float>(gfx.get_render_width()),
+                        static_cast<float>(gfx.get_render_height()),
+                        static_cast<float>(original_image.width),
+                        static_cast<float>(original_image.height)
+                    );
+                    control_block->before_canvas_srv_ptr = reinterpret_cast<uint64_t>(gfx.get_before_canvas_srv());
+                } else {
+                    control_block->before_canvas_srv_ptr = 0;
+                }
+
+                gfx.set_depth_render_target();
+                gfx.clear_depth_canvas(1.0f);
+                if (active_image.has_depth && active_image.depth_srv) {
+                    blit.render_depth_transformed(
+                        gfx.get_context(),
+                        active_image.depth_srv.Get(),
+                        viewport.get_transform(),
+                        static_cast<float>(gfx.get_render_width()),
+                        static_cast<float>(gfx.get_render_height()),
+                        static_cast<float>(active_image.width),
+                        static_cast<float>(active_image.height),
+                        active_image.far_plane
+                    );
+                }
+
+                gfx.set_render_target();
+                gfx.clear(idle_color);
+            }
 
             float menu_h = custom_ui.get_menu_bar_height();
             float tool_options_h = custom_ui.get_tool_options_height();
@@ -3145,46 +3868,15 @@ static int run_app(int argc, wchar_t **argv) {
                                 auto &rdoc = app_documents[active_doc_idx];
                                 rdoc.project_path.clear(); // force Save As
                                 rdoc.display_name = L"Recovered_" + fs::path(e.path).stem().wstring();
-                                rdoc.is_dirty = true;
-                                rdoc.flip_horizontal = out_extra.flip_horizontal;
-                                rdoc.flip_vertical = out_extra.flip_vertical;
-                                rdoc.depth_invert = out_extra.depth_invert;
-                                rdoc.master_bypass = out_extra.master_bypass;
-                                if (!out_layers.empty()) {
-                                    rdoc.layer_stack.clear();
-                                    rdoc.layer_stack.doc_width = manifest.image_width > 0 ? manifest.image_width : rdoc.image.width;
-                                    rdoc.layer_stack.doc_height = manifest.image_height > 0 ? manifest.image_height : rdoc.image.height;
-                                    for (const auto &se : out_layers) {
-                                        std::vector<uint8_t> rgba;
-                                        uint32_t lw = 0, lh = 0;
-                                        if (lifecycle_ops::decode_png_bytes_to_rgba(se.png_bytes, rgba, lw, lh)) {
-                                            int li = rdoc.layer_stack.add_layer_from_rgba(se.name, lw, lh, rgba.data(), rgba.size(), gfx.get_device(), false);
-                                            if (li >= 0) {
-                                                auto &L = rdoc.layer_stack.layers[li];
-                                                L.visible = se.visible;
-                                                L.blend_mode = static_cast<gui::BlendMode>(se.blend_mode);
-                                                L.opacity = se.opacity;
-                                                L.offset_x = se.offset_x;
-                                                L.offset_y = se.offset_y;
-                                                L.rotation_deg = se.rotation_deg;
-                                                L.scale_x = se.scale_x;
-                                                L.scale_y = se.scale_y;
-                                                L.lock_alpha = se.lock_alpha;
-                                                L.lock_pixels = se.lock_pixels;
-                                                L.lock_position = se.lock_position;
-                                            }
-                                        }
-                                    }
-                                    if (!rdoc.layer_stack.layers.empty()) {
-                                        rdoc.layer_stack.active_index = std::clamp(manifest.active_layer_index, 0, static_cast<int>(rdoc.layer_stack.layers.size()) - 1);
-                                    }
-                                }
-                                restore_active_doc_state(active_doc_idx, false);
-                                sync_tabs_to_ui();
+                                apply_loaded_project_state(rdoc, manifest, out_layers, out_preset_path, out_extra, true);
                             }
                             recovered++;
+                        } else {
+                            remove_doc_workspace_dir(doc_stage_dir_key(alloc_id));
+                            host_log::warn("Autosave", "Failed to decode recovered image: " + wide_to_utf8(rec_img.error_msg));
                         }
                     } else {
+                        remove_doc_workspace_dir(doc_stage_dir_key(alloc_id));
                         host_log::warn("Autosave", "Failed to recover snapshot: " + wide_to_utf8(load_err));
                     }
                 }
@@ -3283,23 +3975,31 @@ static int run_app(int argc, wchar_t **argv) {
             if (custom_ui.pop_export_depth_png_request() && active_image.has_depth && !active_image.depth_pixels.empty()) {
                 std::wstring out_p;
                 if (gui::save_file_dialog(gfx.get_hwnd(), L"16-bit PNG (*.png)\0*.png\0", L"png", out_p)) {
-                    std::wstring base_p = (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) ? app_documents[active_doc_idx].file_path : L"";
                     std::string derr;
                     bool ok = false;
-                    if (!base_p.empty() && fs::exists(base_p)) {
-                        ok = DepthManager::get().export_depth(base_p, out_p, true, derr);
-                    }
-                    if (!ok && active_image.depth_width > 0 && active_image.depth_height > 0) {
-                        // Direct export from live buffer using temporary sidecar
-                        fs::path tmp_sc = get_workspace_root() / L"export_depth_tmp.sldepth";
+                    // CORE-10: export from live depth buffer first (respects crop/flip/attached depth)
+                    if (active_image.depth_width > 0 && active_image.depth_height > 0 &&
+                        active_image.depth_pixels.size() == static_cast<size_t>(active_image.depth_width) * active_image.depth_height) {
+                        fs::path ws_dir = get_workspace_root();
+                        std::error_code tec;
+                        if (!ws_dir.empty()) fs::create_directories(ws_dir, tec);
+                        fs::path tmp_sc = ws_dir / L"export_depth_tmp.sldepth";
                         SidecarDepthHeader hdr{};
                         hdr.width = active_image.depth_width;
                         hdr.height = active_image.depth_height;
-                        hdr.far_plane_used = active_image.far_plane;
+                        hdr.flags = kSidecarFlagValid;
+                        hdr.far_plane_used = active_image.far_plane > 0.0f ? active_image.far_plane : 1000.0f;
                         if (depth_file::write_sidecar(wide_to_utf8(tmp_sc.wstring()), hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), derr)) {
                             fs::path tmp_png = tmp_sc; tmp_png.replace_extension(L".png");
                             ok = DepthManager::get().export_depth(tmp_png.wstring(), out_p, true, derr);
-                            std::error_code tec; fs::remove(tmp_sc, tec);
+                            fs::remove(tmp_sc, tec);
+                        }
+                    }
+                    if (!ok) {
+                        std::wstring base_p = (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) ? app_documents[active_doc_idx].file_path : L"";
+                        std::error_code bec;
+                        if (!base_p.empty() && fs::exists(base_p, bec)) {
+                            ok = DepthManager::get().export_depth(base_p, out_p, true, derr);
                         }
                     }
                     custom_ui.set_status_message(ok ? "Exported 16-bit depth PNG" : ("Depth export failed: " + derr), !ok, 5.0f);
@@ -3311,7 +4011,8 @@ static int run_app(int argc, wchar_t **argv) {
                     SidecarDepthHeader hdr{};
                     hdr.width = active_image.depth_width;
                     hdr.height = active_image.depth_height;
-                    hdr.far_plane_used = active_image.far_plane;
+                    hdr.flags = kSidecarFlagValid;
+                    hdr.far_plane_used = active_image.far_plane > 0.0f ? active_image.far_plane : 1000.0f;
                     std::string derr;
                     bool ok = depth_file::write_sidecar(wide_to_utf8(out_p), hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), derr);
                     custom_ui.set_status_message(ok ? "Exported .sldepth sidecar" : ("Depth export failed: " + derr), !ok, 5.0f);
@@ -3601,43 +4302,26 @@ static int run_app(int argc, wchar_t **argv) {
                             const auto &adoc = app_documents[di];
                             if (!adoc.is_dirty) continue;
                             fs::path snap_path = autosave_dir / (L"pid_" + std::to_wstring(GetCurrentProcessId()) + L"_doc_" + std::to_wstring(adoc.id) + L".autosave");
-                            project_file::ViewportState vs;
-                            vs.zoom = adoc.zoom;
-                            vs.angle = adoc.angle;
-                            vs.pan[0] = adoc.pan_x;
-                            vs.pan[1] = adoc.pan_y;
-                            project_file::DepthState ds;
-                            ds.has_depth = adoc.image.has_depth;
-                            ds.far_plane = adoc.image.far_plane;
-                            std::vector<project_file::SerializedLayerEntry> slayers;
-                            slayers.reserve(adoc.layer_stack.layers.size());
-                            for (const auto &l : adoc.layer_stack.layers) {
-                                project_file::SerializedLayerEntry e;
-                                e.id = l.id;
-                                e.name = l.name;
-                                e.type = l.is_text_layer ? 1 : 0;
-                                e.visible = l.visible;
-                                e.blend_mode = static_cast<int>(l.blend_mode);
-                                e.opacity = l.opacity;
-                                e.fill_opacity = l.fill_opacity;
-                                e.offset_x = l.offset_x;
-                                e.offset_y = l.offset_y;
-                                e.rotation_deg = l.rotation_deg;
-                                e.scale_x = l.scale_x;
-                                e.scale_y = l.scale_y;
-                                e.width = l.width;
-                                e.height = l.height;
-                                if (!l.rgba_pixels.empty() && l.width > 0 && l.height > 0) {
-                                    lifecycle_ops::encode_rgba_to_png_bytes(l.rgba_pixels.data(), l.width, l.height, e.png_bytes);
-                                }
-                                slayers.push_back(std::move(e));
+                            ProjectSnapshotPayload payload;
+                            std::string payload_err;
+                            if (!build_project_snapshot_payload(adoc, L"autosave_depth_", payload, payload_err)) {
+                                host_log::warn_w("Autosave", L"Snapshot payload failed for doc " + adoc.display_name + L": " + utf8_to_wide(payload_err));
+                                continue;
                             }
-                            auto ini_bytes = lifecycle_ops::serialize_effects_to_preset_ini(adoc.effects);
                             std::wstring aerr;
-                            std::wstring src_img = (!adoc.file_path.empty() && fs::exists(adoc.file_path, aec)) ? adoc.file_path : L"";
-                            const uint32_t cw = adoc.layer_stack.doc_width > 0 ? adoc.layer_stack.doc_width : adoc.image.width;
-                            const uint32_t ch = adoc.layer_stack.doc_height > 0 ? adoc.layer_stack.doc_height : adoc.image.height;
-                            if (project_file::save_project_v2(snap_path.wstring(), src_img, ini_bytes, vs, ds, slayers, cw, ch, adoc.layer_stack.active_index, aerr)) {
+                            std::wstring src_img = (!adoc.file_path.empty() && fs::exists(adoc.file_path, aec)) ? adoc.file_path : adoc.source_path;
+                            if (project_file::save_project_v2(
+                                    snap_path.wstring(),
+                                    src_img,
+                                    payload.preset_ini,
+                                    payload.vs,
+                                    payload.ds,
+                                    payload.layers,
+                                    payload.canvas_w,
+                                    payload.canvas_h,
+                                    adoc.layer_stack.active_index,
+                                    aerr,
+                                    &payload.extra)) {
                                 saved_count++;
                             } else {
                                 host_log::warn_w("Autosave", L"Snapshot failed for doc " + adoc.display_name + L": " + aerr);
@@ -3727,6 +4411,8 @@ static int run_app(int argc, wchar_t **argv) {
                 if ((flip_h || flip_v) && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
                     auto &doc = app_documents[active_doc_idx];
                     push_doc_undo(doc, flip_h ? "Flip Horizontal" : "Flip Vertical");
+                    const uint32_t doc_w = doc.layer_stack.doc_width > 0 ? doc.layer_stack.doc_width : active_image.width;
+                    const uint32_t doc_h = doc.layer_stack.doc_height > 0 ? doc.layer_stack.doc_height : active_image.height;
                     bool any_flipped = false;
                     for (auto &layer : doc.layer_stack.layers) {
                         if (layer.lock_pixels || layer.width == 0 || layer.height == 0 ||
@@ -3746,7 +4432,15 @@ static int run_app(int argc, wchar_t **argv) {
                             }
                         }
                         layer.rgba_pixels = std::move(flipped);
-                        layer.is_text_layer = false;
+                        if (flip_h && doc_w > 0) {
+                            layer.offset_x = static_cast<float>(doc_w) - static_cast<float>(lw) - layer.offset_x;
+                        }
+                        if (flip_v && doc_h > 0) {
+                            layer.offset_y = static_cast<float>(doc_h) - static_cast<float>(lh) - layer.offset_y;
+                        }
+                        if ((flip_h != flip_v) && std::abs(layer.rotation_deg) > 1e-4f) {
+                            layer.rotation_deg = -layer.rotation_deg;
+                        }
                         layer.mark_dirty();
                         layer.sync_to_gpu(gfx.get_device(), gfx.get_context());
                         any_flipped = true;
@@ -4166,7 +4860,11 @@ static int run_app(int argc, wchar_t **argv) {
                         };
                         auto &tdoc = app_documents[target_doc_idx];
                         apply_depth(tdoc.image);
+                        tdoc.is_dirty = true;
                         tdoc.depth_status_text.clear();
+                        if (on_target_doc && control_block) {
+                            control_block->project_dirty = 1;
+                        }
                         if (s_depth_target_erase_step > 0) {
                             fs::path sc_p = s_depth_target_path;
                             sc_p.replace_extension(L".sldepth");
@@ -4237,7 +4935,7 @@ static int run_app(int argc, wchar_t **argv) {
                         tdoc.erase_redo_stack.clear();
                         tdoc.erase_step = static_cast<uint32_t>(ev.step);
                         tdoc.erase_count = static_cast<uint32_t>(ev.total);
-                        tdoc.is_dirty = (ev.step > 0);
+                        tdoc.is_dirty = tdoc.is_dirty || (ev.step > 0);
                         tdoc.inpaint_status_text.clear();
 
                         if (is_active_doc) {
@@ -4373,6 +5071,10 @@ static int run_app(int argc, wchar_t **argv) {
                 }
             }
 
+            if (!should_render_frame) {
+                break;
+            }
+
             bool effective_depth_peek = depth_peek || custom_ui.is_depth_peek_active();
             active_image.far_plane = custom_ui.get_depth_far_plane();
             if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
@@ -4404,35 +5106,7 @@ static int run_app(int argc, wchar_t **argv) {
             } else if (active_image.srv) {
                 ID3D11ShaderResourceView *comp_srv = active_image.srv.Get();
                 if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
-                    auto &doc = app_documents[active_doc_idx];
-                    if (!doc.layer_stack.layers.empty() && doc.layer_stack.doc_width > 0 && doc.layer_stack.doc_height > 0) {
-                        auto layer_filter = [&](DocumentLayer &layer, ID3D11ShaderResourceView *src_srv) -> ID3D11ShaderResourceView * {
-                            if (custom_ui.is_master_bypass_active() || layer.effects.empty() || !src_srv) return src_srv;
-                            return pipeline.process(
-                                gfx.get_context(),
-                                src_srv,
-                                layer.width,
-                                layer.height,
-                                layer.effects,
-                                doc.image.has_depth ? doc.image.depth_srv.Get() : nullptr,
-                                dt
-                            );
-                        };
-                        if (auto *cs = layer_compositor.composite_stack(
-                                gfx.get_context(),
-                                doc.layer_stack.doc_width,
-                                doc.layer_stack.doc_height,
-                                doc.layer_stack.layers,
-                                layer_filter)) {
-                            comp_srv = cs;
-                        } else {
-                            static bool s_warned_comp_null = false;
-                            if (!s_warned_comp_null) {
-                                s_warned_comp_null = true;
-                                host_log::warn("Compositor", "composite_stack returned null during live render");
-                            }
-                        }
-                    }
+                    comp_srv = resolve_doc_base_srv(app_documents[active_doc_idx], dt);
                 }
 
                 // FX-06: advance pipeline frame timer once per rendered frame (not per layer pass)
@@ -4442,6 +5116,8 @@ static int run_app(int argc, wchar_t **argv) {
                 if (custom_ui.is_master_bypass_active()) {
                     display_srv = comp_srv;
                 } else {
+                    last_compiled_fx_w = active_image.width;
+                    last_compiled_fx_h = active_image.height;
                     display_srv = pipeline.process(
                         gfx.get_context(),
                         comp_srv,
@@ -4626,10 +5302,16 @@ static int run_app(int argc, wchar_t **argv) {
                 sync = 0;
             }
             HRESULT phr = gfx.present(sync, 0);
-            if (gfx.is_device_lost()) {
-                wchar_t rbuf[32] = {};
-                swprintf_s(rbuf, L"0x%08lX", static_cast<unsigned long>(gfx.get_device_removed_reason()));
-                custom_ui.set_status_message("GPU device lost (" + wide_to_utf8(rbuf) + ") — save/restart ShaderLab", true, 30.0f);
+            if (gfx.is_device_lost() || phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET) {
+                if (!device_lost_latched) {
+                    device_lost_latched = true;
+                    wchar_t rbuf[32] = {};
+                    swprintf_s(rbuf, L"0x%08lX", static_cast<unsigned long>(gfx.get_device_removed_reason()));
+                    std::wstring dmsg = L"GPU device lost (" + std::wstring(rbuf) + L") — save/restart ShaderLab";
+                    set_host_status(control_block, dmsg);
+                    custom_ui.set_status_message(wide_to_utf8(dmsg), true, 30.0f);
+                    update_window_title(L"ShaderLab - [GPU Device Lost - Save & Restart]");
+                }
                 gfx.clear_device_lost_alert();
             } else if (FAILED(phr) && phr != DXGI_STATUS_OCCLUDED) {
                 host_log::warn("GfxDevice", "Present returned hr=" + std::to_string(phr));
