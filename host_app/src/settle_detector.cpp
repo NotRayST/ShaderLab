@@ -2,6 +2,25 @@
 #include <cmath>
 #include <algorithm>
 
+static bool is_4bpp_format(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static double compute_sample_diff(const uint32_t *a, const uint32_t *b, size_t count) {
     if (!a || !b || count == 0) return 0.0;
     uint64_t total = 0;
@@ -46,6 +65,7 @@ bool SettleDetector::check_convergence(
 
     D3D11_TEXTURE2D_DESC desc = {};
     back_buffer->GetDesc(&desc);
+    if (desc.Width == 0 || desc.Height == 0 || !is_4bpp_format(desc.Format)) return false;
 
     // allocate double buffered staging textures when resolution changes
     if (!m_staging[0] || !m_staging[1] || m_staging_width != desc.Width || m_staging_height != desc.Height) {
@@ -80,6 +100,10 @@ bool SettleDetector::check_convergence(
     uint32_t read_slot = 1 - write_slot;
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(context->Map(m_staging[read_slot].Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+    if (!mapped.pData || mapped.RowPitch < m_staging_width * sizeof(uint32_t)) {
+        context->Unmap(m_staging[read_slot].Get(), 0);
+        return false;
+    }
 
     size_t curr_slot = (m_frames_in_flight - 2) % kHistoryFrames;
     const uint8_t *base_ptr = static_cast<const uint8_t *>(mapped.pData);
