@@ -3742,6 +3742,12 @@ static int run_app(int argc, wchar_t **argv) {
             }
 
             // before canvas (for un-erased comparison in before/after split)
+            static bool s_was_depth_processing = false;
+            static uint32_t s_depth_target_doc_id = 0;
+            static size_t s_depth_target_erase_step = 0;
+            static std::wstring s_depth_target_path;
+            static bool s_was_erase_processing = false;
+            static uint32_t s_erase_target_doc_id = 0;
             static bool s_prev_d_pressed = false;
             if (is_d_pressed != s_prev_d_pressed) {
                 s_prev_d_pressed = is_d_pressed;
@@ -4759,13 +4765,6 @@ static int run_app(int argc, wchar_t **argv) {
                     }
                 }
             }
-
-            static bool s_was_depth_processing = false;
-            static uint32_t s_depth_target_doc_id = 0;
-            static size_t s_depth_target_erase_step = 0;
-            static std::wstring s_depth_target_path;
-            static bool s_was_erase_processing = false;
-            static uint32_t s_erase_target_doc_id = 0;
 
             std::string depth_enc;
             float depth_far = 1000.0f;
