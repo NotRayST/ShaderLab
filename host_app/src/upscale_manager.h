@@ -35,6 +35,7 @@ struct UpscaleSettings {
     bool upscale_alpha = true;
     bool use_fp16 = true;
     bool lock_aspect = true;
+    bool auto_download = false;
     uint32_t last_src_w = 0;
     uint32_t last_src_h = 0;
 };

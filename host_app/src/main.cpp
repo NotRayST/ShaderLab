@@ -709,6 +709,19 @@ static int run_app(int argc, wchar_t **argv) {
                     if (shaderlab::UniversalHlslParser::parse_shader_metadata_file(p, 1280, 720, fx, err)) {
                         std::lock_guard<std::mutex> lk(mtx);
                         pending.push_back(std::move(fx));
+                    } else {
+                        // Surface broken shaders as red error rows instead of silently dropping them
+                        ShaderLabEffect broken_fx;
+                        broken_fx.name = p.stem().string();
+                        if (broken_fx.name.empty()) broken_fx.name = "Broken Shader";
+                        broken_fx.file_path = wide_to_utf8(p.wstring());
+                        broken_fx.enabled = false;
+                        std::string ext = p.extension().string();
+                        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        broken_fx.engine_type = (ext == ".shader") ? "Unity" : (ext == ".gdshader") ? "Godot" : (ext == ".hlsl") ? "HLSL" : "ReShade";
+                        broken_fx.compile_error = err.empty() ? "Failed to parse shader file." : err;
+                        std::lock_guard<std::mutex> lk(mtx);
+                        pending.push_back(std::move(broken_fx));
                     }
                     done.fetch_add(1);
                 }
@@ -768,8 +781,18 @@ static int run_app(int argc, wchar_t **argv) {
             }
         }
         if (!stale_snaps.empty()) {
+            std::vector<gui::GuiManager::AutosaveRecoveryEntry> rec_entries;
+            rec_entries.reserve(stale_snaps.size());
+            for (const auto &sp : stale_snaps) {
+                gui::GuiManager::AutosaveRecoveryEntry e;
+                e.path = sp.wstring();
+                e.label = wide_to_utf8(sp.filename().wstring());
+                std::error_code sz_ec;
+                e.size_bytes = fs::file_size(sp, sz_ec);
+                rec_entries.push_back(std::move(e));
+            }
             host_log::warn("Autosave", "Found " + std::to_string(stale_snaps.size()) + " recovery snapshot(s) from a previous session");
-            custom_ui.set_status_message("Found " + std::to_string(stale_snaps.size()) + " autosave recovery file(s) in %APPDATA%\\ShaderLab\\autosave", false, 10.0f);
+            custom_ui.set_autosave_recovery_entries(std::move(rec_entries));
         }
     }
 
@@ -1592,12 +1615,63 @@ static int run_app(int argc, wchar_t **argv) {
         std::wstring out_path = !explicit_path.empty() ? explicit_path : doc.last_export_path;
         bool use_force_as = explicit_path.empty() && (force_export_as || out_path.empty());
         std::wstring stem = fs::path(doc.display_name.empty() ? L"ShaderLab_Export" : doc.display_name).stem().wstring();
+
+        // TOOL-01: bake non-destructive viewport rotation onto export canvas
+        const float export_angle = (doc_idx == active_doc_idx) ? viewport.get_transform().angle : doc.angle;
+        ComPtr<ID3D11Texture2D> export_tex = tex;
+        float norm_ang = std::fmod(export_angle, 360.0f);
+        if (norm_ang > 180.0f) norm_ang -= 360.0f;
+        if (norm_ang < -180.0f) norm_ang += 360.0f;
+        if (std::abs(norm_ang) > 0.01f) {
+            std::vector<uint8_t> src_rgba;
+            uint32_t sw = 0, sh = 0;
+            if (lifecycle_ops::readback_texture_rgba(gfx.get_device(), gfx.get_context(), tex.Get(), src_rgba, sw, sh, false) && sw > 0 && sh > 0) {
+                uint32_t rw = 0, rh = 0;
+                ViewportController::get_rotated_aabb(sw, sh, norm_ang, rw, rh);
+                std::vector<uint8_t> rot_rgba(static_cast<size_t>(rw) * static_cast<size_t>(rh) * 4u, 0);
+                const float rad = norm_ang * (3.14159265358979323846f / 180.0f);
+                const float c = std::cos(rad), s = std::sin(rad);
+                const float scx = static_cast<float>(sw) * 0.5f, scy = static_cast<float>(sh) * 0.5f;
+                const float rcx = static_cast<float>(rw) * 0.5f, rcy = static_cast<float>(rh) * 0.5f;
+                for (uint32_t dy = 0; dy < rh; ++dy) {
+                    for (uint32_t dx = 0; dx < rw; ++dx) {
+                        const float px = static_cast<float>(dx) + 0.5f - rcx;
+                        const float py = static_cast<float>(dy) + 0.5f - rcy;
+                        const float sx = px * c + py * s + scx - 0.5f;
+                        const float sy = -px * s + py * c + scy - 0.5f;
+                        if (sx < 0.0f || sy < 0.0f || sx >= static_cast<float>(sw - 1) || sy >= static_cast<float>(sh - 1)) continue;
+                        const uint32_t x0 = static_cast<uint32_t>(sx), y0 = static_cast<uint32_t>(sy);
+                        const float fx = sx - static_cast<float>(x0), fy = sy - static_cast<float>(y0);
+                        const size_t i00 = (static_cast<size_t>(y0) * sw + x0) * 4u;
+                        const size_t i10 = i00 + 4u;
+                        const size_t i01 = i00 + static_cast<size_t>(sw) * 4u;
+                        const size_t i11 = i01 + 4u;
+                        const size_t di = (static_cast<size_t>(dy) * rw + dx) * 4u;
+                        for (int ch = 0; ch < 4; ++ch) {
+                            float top = src_rgba[i00 + ch] + (src_rgba[i10 + ch] - src_rgba[i00 + ch]) * fx;
+                            float bot = src_rgba[i01 + ch] + (src_rgba[i11 + ch] - src_rgba[i01 + ch]) * fx;
+                            rot_rgba[di + ch] = static_cast<uint8_t>(std::clamp(top + (bot - top) * fy + 0.5f, 0.0f, 255.0f));
+                        }
+                    }
+                }
+                D3D11_TEXTURE2D_DESC rtd{};
+                rtd.Width = rw; rtd.Height = rh; rtd.MipLevels = 1; rtd.ArraySize = 1;
+                rtd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rtd.SampleDesc.Count = 1;
+                rtd.Usage = D3D11_USAGE_IMMUTABLE; rtd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                D3D11_SUBRESOURCE_DATA rinit{ rot_rgba.data(), rw * 4u, 0 };
+                ComPtr<ID3D11Texture2D> rtex;
+                if (SUCCEEDED(gfx.get_device()->CreateTexture2D(&rtd, &rinit, &rtex)) && rtex) {
+                    export_tex = rtex;
+                }
+            }
+        }
+
         std::wstring err;
         if (!lifecycle_ops::execute_export_texture(
                 gfx.get_hwnd(),
                 gfx.get_device(),
                 gfx.get_context(),
-                tex.Get(),
+                export_tex.Get(),
                 out_path,
                 use_force_as,
                 prefs.default_export_format,
@@ -2269,7 +2343,8 @@ static int run_app(int argc, wchar_t **argv) {
         if (control_block->preview_counter != last_preview_counter) {
             last_preview_counter = control_block->preview_counter;
             if (wcslen(control_block->preview_path) > 0 && fs::exists(control_block->preview_path)) {
-                if (project_file::is_project_file(control_block->preview_path)) {
+                if (project_file::is_project_file(control_block->preview_path) ||
+                    fs::path(control_block->preview_path).extension() == L".autosave") {
                     std::wstring proj_src_path = control_block->preview_path;
                     int existing_proj_idx = find_open_doc_by_path(proj_src_path);
                     if (existing_proj_idx >= 0) {
@@ -3045,6 +3120,204 @@ static int run_app(int argc, wchar_t **argv) {
                 open_image_path_as_tab(open_path, true);
             }
 
+            if (custom_ui.pop_autosave_recover_all()) {
+                auto entries = custom_ui.get_autosave_recovery_entries();
+                int recovered = 0;
+                for (const auto &e : entries) {
+                    std::error_code rec_ec;
+                    if (!fs::exists(e.path, rec_ec)) continue;
+                    uint32_t alloc_id = next_doc_id++;
+                    fs::path ws_dir = get_workspace_root();
+                    fs::path proj_ws = ws_dir.empty() ? fs::path() : (ws_dir / doc_stage_dir_key(alloc_id));
+                    if (!proj_ws.empty()) {
+                        fs::remove_all(proj_ws, rec_ec);
+                        fs::create_directories(proj_ws, rec_ec);
+                    }
+                    std::wstring out_img_path, out_preset_path, load_err;
+                    project_file::ProjectManifest manifest;
+                    std::vector<project_file::SerializedLayerEntry> out_layers;
+                    project_file::ExtraProjectState out_extra;
+                    if (project_file::load_project_v2(e.path, proj_ws.wstring(), out_img_path, out_preset_path, manifest, out_layers, load_err, &out_extra)) {
+                        LoadedImage rec_img;
+                        if (ImageLoader::load_from_file(gfx.get_device(), out_img_path.c_str(), rec_img)) {
+                            add_or_open_document(out_img_path, std::move(rec_img), true, alloc_id, L"");
+                            if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                                auto &rdoc = app_documents[active_doc_idx];
+                                rdoc.project_path.clear(); // force Save As
+                                rdoc.display_name = L"Recovered_" + fs::path(e.path).stem().wstring();
+                                rdoc.is_dirty = true;
+                                rdoc.flip_horizontal = out_extra.flip_horizontal;
+                                rdoc.flip_vertical = out_extra.flip_vertical;
+                                rdoc.depth_invert = out_extra.depth_invert;
+                                rdoc.master_bypass = out_extra.master_bypass;
+                                if (!out_layers.empty()) {
+                                    rdoc.layer_stack.clear();
+                                    rdoc.layer_stack.doc_width = manifest.image_width > 0 ? manifest.image_width : rdoc.image.width;
+                                    rdoc.layer_stack.doc_height = manifest.image_height > 0 ? manifest.image_height : rdoc.image.height;
+                                    for (const auto &se : out_layers) {
+                                        std::vector<uint8_t> rgba;
+                                        uint32_t lw = 0, lh = 0;
+                                        if (lifecycle_ops::decode_png_bytes_to_rgba(se.png_bytes, rgba, lw, lh)) {
+                                            int li = rdoc.layer_stack.add_layer_from_rgba(se.name, lw, lh, rgba.data(), rgba.size(), gfx.get_device(), false);
+                                            if (li >= 0) {
+                                                auto &L = rdoc.layer_stack.layers[li];
+                                                L.visible = se.visible;
+                                                L.blend_mode = static_cast<gui::BlendMode>(se.blend_mode);
+                                                L.opacity = se.opacity;
+                                                L.offset_x = se.offset_x;
+                                                L.offset_y = se.offset_y;
+                                                L.rotation_deg = se.rotation_deg;
+                                                L.scale_x = se.scale_x;
+                                                L.scale_y = se.scale_y;
+                                                L.lock_alpha = se.lock_alpha;
+                                                L.lock_pixels = se.lock_pixels;
+                                                L.lock_position = se.lock_position;
+                                            }
+                                        }
+                                    }
+                                    if (!rdoc.layer_stack.layers.empty()) {
+                                        rdoc.layer_stack.active_index = std::clamp(manifest.active_layer_index, 0, static_cast<int>(rdoc.layer_stack.layers.size()) - 1);
+                                    }
+                                }
+                                restore_active_doc_state(active_doc_idx, false);
+                                sync_tabs_to_ui();
+                            }
+                            recovered++;
+                        }
+                    } else {
+                        host_log::warn("Autosave", "Failed to recover snapshot: " + wide_to_utf8(load_err));
+                    }
+                }
+                custom_ui.set_autosave_recovery_entries({});
+                custom_ui.set_status_message("Recovered " + std::to_string(recovered) + " autosave snapshot(s)", recovered == 0, 6.0f);
+            }
+            if (custom_ui.pop_autosave_discard_all()) {
+                auto entries = custom_ui.get_autosave_recovery_entries();
+                for (const auto &e : entries) {
+                    std::error_code dec;
+                    fs::remove(e.path, dec);
+                }
+                custom_ui.set_autosave_recovery_entries({});
+                custom_ui.set_status_message("Discarded autosave recovery snapshots", false, 4.0f);
+            }
+
+            if (custom_ui.pop_open_attach_depth_dialog()) {
+                std::wstring dp;
+                if (gui::open_file_dialog(
+                        gfx.get_hwnd(),
+                        L"Depth Sources (*.sldepth;*.png;*.jpg;*.jpeg;*.exr;*.bmp;*.tga)\0*.sldepth;*.png;*.jpg;*.jpeg;*.exr;*.bmp;*.tga\0All Files (*.*)\0*.*\0",
+                        dp)) {
+                    // Route through attach depth handler below
+                    SidecarDepthHeader sh = {};
+                    std::vector<float> depth_floats;
+                    std::string d_err;
+                    if (depth_file::read_sidecar(wide_to_utf8(dp), sh, depth_floats, d_err) &&
+                        sh.width > 0 && sh.height > 0 &&
+                        depth_floats.size() == static_cast<size_t>(sh.width) * static_cast<size_t>(sh.height)) {
+                        bool is_flat = false; float min_d = 0.0f, max_d = 1.0f;
+                        depth_file::sanitize_and_analyze(depth_floats.data(), depth_floats.size(), is_flat, min_d, max_d);
+                        D3D11_TEXTURE2D_DESC dtd = {};
+                        dtd.Width = sh.width; dtd.Height = sh.height; dtd.MipLevels = 1; dtd.ArraySize = 1;
+                        dtd.Format = DXGI_FORMAT_R32_FLOAT; dtd.SampleDesc.Count = 1;
+                        dtd.Usage = D3D11_USAGE_IMMUTABLE; dtd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                        D3D11_SUBRESOURCE_DATA init = { depth_floats.data(), sh.width * static_cast<UINT>(sizeof(float)), 0 };
+                        ComPtr<ID3D11Texture2D> dtex; ComPtr<ID3D11ShaderResourceView> dsrv;
+                        if (SUCCEEDED(gfx.get_device()->CreateTexture2D(&dtd, &init, &dtex)) && dtex &&
+                            SUCCEEDED(gfx.get_device()->CreateShaderResourceView(dtex.Get(), nullptr, &dsrv)) && dsrv) {
+                            active_image.has_depth = true; active_image.is_flat = is_flat;
+                            active_image.depth_texture = dtex; active_image.depth_srv = dsrv;
+                            active_image.depth_width = sh.width; active_image.depth_height = sh.height;
+                            active_image.depth_pixels = std::move(depth_floats);
+                            active_image.far_plane = (sh.far_plane_used > 0.0f) ? sh.far_plane_used : active_image.far_plane;
+                            if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                                app_documents[active_doc_idx].image = active_image;
+                                app_documents[active_doc_idx].is_dirty = true;
+                            }
+                            sync_depth_to_ipc();
+                            custom_ui.set_depth_status(true, sh.width, sh.height, active_image.far_plane);
+                            custom_ui.set_status_message("Attached depth: " + wide_to_utf8(fs::path(dp).filename().wstring()), false);
+                            sync_tabs_to_ui();
+                        }
+                    } else {
+                        LoadedImage dimg;
+                        if (ImageLoader::load_from_file(gfx.get_device(), dp.c_str(), dimg)) {
+                            active_image.has_depth = true;
+                            active_image.depth_srv = dimg.has_depth ? dimg.depth_srv : dimg.srv;
+                            active_image.depth_texture = dimg.has_depth ? dimg.depth_texture : dimg.texture;
+                            active_image.depth_width = dimg.has_depth ? dimg.depth_width : dimg.width;
+                            active_image.depth_height = dimg.has_depth ? dimg.depth_height : dimg.height;
+                            if (dimg.has_depth) active_image.depth_pixels = std::move(dimg.depth_pixels);
+                            if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                                app_documents[active_doc_idx].image = active_image;
+                                app_documents[active_doc_idx].is_dirty = true;
+                            }
+                            sync_depth_to_ipc();
+                            custom_ui.set_depth_status(true, active_image.depth_width, active_image.depth_height, active_image.far_plane);
+                            custom_ui.set_status_message("Attached depth: " + wide_to_utf8(fs::path(dp).filename().wstring()), false);
+                            sync_tabs_to_ui();
+                        } else {
+                            custom_ui.set_status_message("Failed to attach depth file", true, 5.0f);
+                        }
+                    }
+                }
+            }
+            if (custom_ui.pop_remove_depth_request()) {
+                if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    auto &doc = app_documents[active_doc_idx];
+                    push_doc_undo(doc, "Remove Depth");
+                    active_image.has_depth = false;
+                    active_image.is_flat = false;
+                    active_image.depth_texture.Reset();
+                    active_image.depth_srv.Reset();
+                    active_image.depth_pixels.clear();
+                    active_image.depth_width = 0;
+                    active_image.depth_height = 0;
+                    doc.image = active_image;
+                    doc.is_dirty = true;
+                    sync_depth_to_ipc();
+                    custom_ui.set_depth_status(false, 0, 0, active_image.far_plane);
+                    custom_ui.set_status_message("Depth map removed", false, 4.0f);
+                    sync_tabs_to_ui();
+                }
+            }
+            if (custom_ui.pop_export_depth_png_request() && active_image.has_depth && !active_image.depth_pixels.empty()) {
+                std::wstring out_p;
+                if (gui::save_file_dialog(gfx.get_hwnd(), L"16-bit PNG (*.png)\0*.png\0", L"png", out_p)) {
+                    std::wstring base_p = (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) ? app_documents[active_doc_idx].file_path : L"";
+                    std::string derr;
+                    bool ok = false;
+                    if (!base_p.empty() && fs::exists(base_p)) {
+                        ok = DepthManager::get().export_depth(base_p, out_p, true, derr);
+                    }
+                    if (!ok && active_image.depth_width > 0 && active_image.depth_height > 0) {
+                        // Direct export from live buffer using temporary sidecar
+                        fs::path tmp_sc = get_workspace_root() / L"export_depth_tmp.sldepth";
+                        SidecarDepthHeader hdr{};
+                        hdr.width = active_image.depth_width;
+                        hdr.height = active_image.depth_height;
+                        hdr.far_plane_used = active_image.far_plane;
+                        if (depth_file::write_sidecar(wide_to_utf8(tmp_sc.wstring()), hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), derr)) {
+                            fs::path tmp_png = tmp_sc; tmp_png.replace_extension(L".png");
+                            ok = DepthManager::get().export_depth(tmp_png.wstring(), out_p, true, derr);
+                            std::error_code tec; fs::remove(tmp_sc, tec);
+                        }
+                    }
+                    custom_ui.set_status_message(ok ? "Exported 16-bit depth PNG" : ("Depth export failed: " + derr), !ok, 5.0f);
+                }
+            }
+            if (custom_ui.pop_export_depth_sldepth_request() && active_image.has_depth && !active_image.depth_pixels.empty()) {
+                std::wstring out_p;
+                if (gui::save_file_dialog(gfx.get_hwnd(), L"ShaderLab Depth (*.sldepth)\0*.sldepth\0", L"sldepth", out_p)) {
+                    SidecarDepthHeader hdr{};
+                    hdr.width = active_image.depth_width;
+                    hdr.height = active_image.depth_height;
+                    hdr.far_plane_used = active_image.far_plane;
+                    std::string derr;
+                    bool ok = depth_file::write_sidecar(wide_to_utf8(out_p), hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), derr);
+                    custom_ui.set_status_message(ok ? "Exported .sldepth sidecar" : ("Depth export failed: " + derr), !ok, 5.0f);
+                }
+            }
+
             int switch_to_tab = -1;
             if (custom_ui.pop_switch_tab_request(switch_to_tab)) {
                 if (switch_to_tab >= 0 && switch_to_tab < static_cast<int>(app_documents.size()) && switch_to_tab != active_doc_idx) {
@@ -3638,6 +3911,7 @@ static int run_app(int argc, wchar_t **argv) {
 
             // Feature #14: AI Super-Resolution Upscaler
             {
+                static fs::path s_pending_upscale_input_png;
                 auto &upscaler = UpscaleManager::get();
                 if (upscaler.pop_upscale_request() &&
                     active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
@@ -3649,6 +3923,7 @@ static int run_app(int argc, wchar_t **argv) {
                     ID3D11ShaderResourceView *comp_srv = render_doc_composite_srv(doc, dt);
                     if (comp_srv && BackbufferDump::save_srv_to_file(
                             gfx.get_device(), gfx.get_context(), comp_srv, in_png.c_str(), true)) {
+                        s_pending_upscale_input_png = in_png;
                         fs::path depth_src;
                         if (active_image.has_depth && !doc.file_path.empty()) {
                             fs::path candidate = fs::path(doc.file_path).replace_extension(L".sldepth");
@@ -3663,6 +3938,11 @@ static int run_app(int argc, wchar_t **argv) {
                 fs::path up_img_path, up_depth_path;
                 std::string up_err;
                 if (upscaler.consume_completed_result(up_img_path, up_depth_path, up_err)) {
+                    if (!s_pending_upscale_input_png.empty()) {
+                        std::error_code rm_ec;
+                        fs::remove(s_pending_upscale_input_png, rm_ec);
+                        s_pending_upscale_input_png.clear();
+                    }
                     if (up_err.empty() && !up_img_path.empty() && fs::exists(up_img_path) &&
                         active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
                         LoadedImage up_loaded;
@@ -3819,7 +4099,16 @@ static int run_app(int argc, wchar_t **argv) {
                         active_path,
                         depth_far,
                         false,
-                        depth_enc
+                        depth_enc,
+                        custom_ui.get_depth_input_size(),
+                        custom_ui.get_depth_gamma(),
+                        custom_ui.get_depth_near_threshold(),
+                        custom_ui.get_depth_sky_threshold(),
+                        custom_ui.get_depth_edge_refine(),
+                        custom_ui.is_depth_invert(),
+                        custom_ui.get_depth_smooth_normals(),
+                        custom_ui.get_depth_smooth_radius(),
+                        custom_ui.get_depth_smooth_eps()
                     );
                     if (triggered) {
                         s_was_depth_processing = true;
@@ -4310,9 +4599,10 @@ static int run_app(int argc, wchar_t **argv) {
                 gfx.get_render_height(),
                 active_image.width,
                 active_image.height,
-                display_zoom,
+                viewport.get_transform().zoom,
                 viewport.get_transform().pan_x,
-                viewport.get_transform().pan_y
+                viewport.get_transform().pan_y,
+                display_zoom
             );
             custom_ui.end_frame();
 

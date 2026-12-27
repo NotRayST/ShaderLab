@@ -585,6 +585,58 @@ void render_right_panel(GuiManager &gui, float right_offset, float top_offset, f
         gui.register_dom_last_item("depth_combo_model", "Machine Learning Depth Estimation", "combo");
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select Depth-Anything-V2 neural encoder checkpoint:\nViT-L: Maximum depth precision (1.3GB)\nViT-B: Balanced accuracy/speed (390MB)\nViT-S: Fastest inference (100MB)");
 
+        ImGui::Spacing();
+        const float half_dw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (ImGui::Button("Attach Depth...", ImVec2(half_dw, 22.0f))) {
+            gui.m_req_open_attach_depth_dialog = true;
+        }
+        gui.register_dom_last_item("depth_btn_attach", "Attach Depth...", "button");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!gui.m_has_depth);
+        if (ImGui::Button("Remove Depth", ImVec2(half_dw, 22.0f))) {
+            gui.m_req_remove_depth = true;
+        }
+        ImGui::EndDisabled();
+        gui.register_dom_last_item("depth_btn_remove", "Remove Depth", "button", false, gui.m_has_depth);
+
+        if (ImGui::CollapsingHeader("Advanced Depth Options")) {
+            ImGui::BeginDisabled(!gui.m_has_depth);
+            if (ImGui::Button("Export 16-bit PNG", ImVec2(half_dw, 22.0f))) {
+                gui.m_req_export_depth_png = true;
+            }
+            gui.register_dom_last_item("depth_btn_export_png", "Export 16-bit PNG", "button", false, gui.m_has_depth);
+            ImGui::SameLine();
+            if (ImGui::Button("Export .sldepth", ImVec2(half_dw, 22.0f))) {
+                gui.m_req_export_depth_sldepth = true;
+            }
+            gui.register_dom_last_item("depth_btn_export_sldepth", "Export .sldepth", "button", false, gui.m_has_depth);
+            ImGui::EndDisabled();
+            ImGui::Spacing();
+
+            ImGui::TextUnformatted("Inference Resolution");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderInt("##depth_input_sz", &gui.m_depth_input_size, 518, 2520, "%d px");
+            ImGui::TextUnformatted("Gamma Curve");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##depth_gamma", &gui.m_depth_gamma, 0.25f, 3.0f, "%.2f");
+            ImGui::TextUnformatted("Near Clip Threshold");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##depth_near_th", &gui.m_depth_near_thresh, 0.0f, 0.5f, "%.3f");
+            ImGui::TextUnformatted("Sky Threshold");
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##depth_sky_th", &gui.m_depth_sky_thresh, 0.0f, 1.0f, "%.3f");
+            ImGui::Checkbox("Edge Refinement", &gui.m_depth_edge_refine);
+            ImGui::Checkbox("Smooth Normals (Guided Filter)", &gui.m_depth_smooth_normals);
+            if (gui.m_depth_smooth_normals) {
+                ImGui::TextUnformatted("Smooth Radius");
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::SliderInt("##depth_smooth_r", &gui.m_depth_smooth_radius, 1, 32);
+                ImGui::TextUnformatted("Smooth Epsilon");
+                ImGui::SetNextItemWidth(-1.0f);
+                ImGui::SliderFloat("##depth_smooth_eps", &gui.m_depth_smooth_eps, 0.0001f, 0.05f, "%.4f");
+            }
+        }
+
         auto &req = ToolRequirements::get();
         auto &dmgr = DepthManager::get();
         if (dmgr.is_downloading()) {

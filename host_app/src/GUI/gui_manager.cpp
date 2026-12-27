@@ -104,6 +104,31 @@ bool GuiManager::initialize(HWND hwnd, ID3D11Device *device, ID3D11DeviceContext
 
     apply_photoshop_gray_theme();
 
+    // Load default font plus Arabic glyph fallback from Windows system fonts
+    io.Fonts->AddFontDefault();
+    static const ImWchar kArabicRanges[] = {
+        0x0600, 0x06FF, // Arabic
+        0x0750, 0x077F, // Arabic Supplement
+        0x08A0, 0x08FF, // Arabic Extended-A
+        0xFB50, 0xFDFF, // Arabic Presentation Forms-A
+        0xFE70, 0xFEFF, // Arabic Presentation Forms-B
+        0
+    };
+    const char *fallback_fonts[] = {
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf"
+    };
+    for (const char *fp : fallback_fonts) {
+        if (GetFileAttributesA(fp) != INVALID_FILE_ATTRIBUTES) {
+            ImFontConfig cfg;
+            cfg.MergeMode = true;
+            cfg.PixelSnapH = true;
+            io.Fonts->AddFontFromFileTTF(fp, 14.0f, &cfg, kArabicRanges);
+            break;
+        }
+    }
+
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     m_cursor_grab = LoadCursorW(hInst, MAKEINTRESOURCEW(IDC_CURSOR_GRAB));
     m_cursor_grip = LoadCursorW(hInst, MAKEINTRESOURCEW(IDC_CURSOR_GRIP));
@@ -1709,7 +1734,8 @@ void GuiManager::begin_frame() {
 
 void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
                         uint32_t img_w, uint32_t img_h,
-                        float zoom_level, float pan_x, float pan_y) {
+                        float zoom_level, float pan_x, float pan_y,
+                        float status_display_zoom) {
     if (!m_initialized) return;
 
     const float menu_height = get_menu_bar_height();
@@ -1759,7 +1785,7 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
         render_right_panel(*this, total_w - right_w, full_body_y, right_w, full_body_h);
     }
 
-    render_bottom_status_bar(*this, total_h - status_bar_h, total_w, status_bar_h, img_w, img_h, zoom_level, pan_x, pan_y);
+    render_bottom_status_bar(*this, total_h - status_bar_h, total_w, status_bar_h, img_w, img_h, zoom_level, pan_x, pan_y, status_display_zoom);
 
     render_menu_bar(*this);
 
@@ -1882,6 +1908,41 @@ void GuiManager::render(uint32_t screen_w, uint32_t screen_h,
 
     if (render_exit_modal_fn) {
         render_exit_modal_fn();
+    }
+
+    if (m_show_autosave_modal && !m_autosave_entries.empty()) {
+        ImGui::OpenPopup("Autosave Recovery");
+        m_show_autosave_modal = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_FirstUseEver);
+    bool autosave_open = true;
+    if (ImGui::BeginPopupModal("Autosave Recovery", &autosave_open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(410.0f);
+        ImGui::TextWrapped("ShaderLab found %zu unsaved recovery snapshot(s) from a previous session:", m_autosave_entries.size());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (ImGui::BeginChild("##autosave_list", ImVec2(410.0f, 110.0f), true)) {
+            for (const auto &entry : m_autosave_entries) {
+                double kb = static_cast<double>(entry.size_bytes) / 1024.0;
+                ImGui::Text("%s (%.1f KB)", entry.label.c_str(), kb);
+            }
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+        if (ImGui::Button("Recover All", ImVec2(128.0f, 26.0f))) {
+            m_req_autosave_recover = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Discard All", ImVec2(128.0f, 26.0f))) {
+            m_req_autosave_discard = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Later", ImVec2(128.0f, 26.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
 
     if (m_show_about_dialog) {

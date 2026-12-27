@@ -600,18 +600,6 @@ std::vector<std::filesystem::path> EffectPipeline::discover_shader_files() {
         d = d.parent_path();
     }
 
-    auto is_duplicate_copy_name = [](const std::string &stem) -> bool {
-        if (stem.size() < 4 || stem.back() != ')') return false;
-        size_t lp = stem.rfind(" (");
-        if (lp == std::string::npos) return false;
-        size_t idx = lp + 2;
-        if (idx >= stem.size() - 1) return false;
-        for (size_t k = idx; k < stem.size() - 1; ++k) {
-            if (!std::isdigit(static_cast<unsigned char>(stem[k]))) return false;
-        }
-        return true;
-    };
-
     std::error_code ec;
     std::unordered_set<std::string> seen_files;
     for (const auto &root : scan_roots) {
@@ -621,7 +609,6 @@ std::vector<std::filesystem::path> EffectPipeline::discover_shader_files() {
             if (!entry.is_regular_file(ec)) continue;
             std::string ext = normalize_key(entry.path().extension().string());
             if (ext == ".fx" || ext == ".shader" || ext == ".gdshader" || ext == ".hlsl") {
-                if (is_duplicate_copy_name(entry.path().stem().string())) continue;
                 auto can = std::filesystem::weakly_canonical(entry.path(), ec);
                 std::string key = normalize_key(ec ? entry.path().string() : can.string());
                 if (seen_files.insert(key).second) {
