@@ -1,10 +1,12 @@
 #include "project_lifecycle_ops.h"
+#include "depth_chunk.h"
 #include "str_utils.h"
 #include "stb_image.h"
 #include "stb_image_write.h"
 
 #include <wrl/client.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <cwctype>
@@ -75,6 +77,15 @@ void stb_stream_write_cb(void *context, void *data, int size) {
     if (!context || !data || size <= 0) return;
     auto *out = static_cast<std::ofstream *>(context);
     out->write(reinterpret_cast<const char *>(data), size);
+}
+
+fs::path make_unique_export_tmp_path(const fs::path &target) {
+    static std::atomic<uint64_t> s_tmp_seq{0};
+    fs::path tmp_p = target;
+    tmp_p += L"." + std::to_wstring(GetCurrentProcessId()) +
+             L"." + std::to_wstring(s_tmp_seq.fetch_add(1, std::memory_order_relaxed)) +
+             L".export.tmp";
+    return tmp_p;
 }
 
 struct SectionEntries {
@@ -285,8 +296,9 @@ bool deserialize_effects_from_preset_ini(const std::vector<uint8_t> &ini_bytes, 
 
     auto meta_it = sections.find("ShaderLab.Effects");
     if (meta_it != sections.end() && meta_it->second.lookup.count("count")) {
+        constexpr int kMaxPresetEffects = 4096;
         int count = 0;
-        try { count = std::max(0, std::stoi(meta_it->second.lookup.at("count"))); } catch (...) { count = 0; }
+        try { count = std::clamp(std::stoi(meta_it->second.lookup.at("count")), 0, kMaxPresetEffects); } catch (...) { count = 0; }
 
         // Merge saved preset entries onto existing discovered shaders instead of wiping unreferenced ones
         std::vector<gui::ShaderLabEffect> untouched = effects;
@@ -394,7 +406,7 @@ bool load_preset_ini_file(const std::wstring &ini_path, std::vector<gui::ShaderL
 bool encode_rgba_to_png_bytes(const uint8_t *rgba, uint32_t width, uint32_t height, std::vector<uint8_t> &out_png_bytes) {
     out_png_bytes.clear();
     if (!rgba || width == 0 || height == 0) return false;
-    stbi_write_force_png_filter = 0;
+    stbi_write_force_png_filter = 1;
     int ok = stbi_write_png_to_func(
         stb_vec_write_cb,
         &out_png_bytes,
@@ -541,30 +553,32 @@ std::wstring ensure_project_extension(const std::wstring &path) {
 }
 
 bool prompt_save_project_path(HWND hwnd, const std::wstring &default_stem, std::wstring &out_path) {
-    wchar_t filename[MAX_PATH] = {};
+    constexpr size_t kDialogPathBuf = 32768;
+    std::vector<wchar_t> filename(kDialogPathBuf, L'\0');
     if (!default_stem.empty()) {
-        wcsncpy_s(filename, default_stem.c_str(), _TRUNCATE);
+        wcsncpy_s(filename.data(), filename.size(), default_stem.c_str(), _TRUNCATE);
     }
 
     OPENFILENAMEW ofn = {};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
     ofn.lpstrFilter = L"ShaderLab Project (*.shaderlab;*.slab)\0*.shaderlab;*.slab\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile = filename;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFile = filename.data();
+    ofn.nMaxFile = static_cast<DWORD>(filename.size());
     ofn.lpstrDefExt = L"shaderlab";
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     if (GetSaveFileNameW(&ofn)) {
-        out_path = ensure_project_extension(filename);
+        out_path = ensure_project_extension(filename.data());
         return true;
     }
     return false;
 }
 
 bool prompt_export_image_path(HWND hwnd, int default_export_format, const std::wstring &default_stem, std::wstring &out_path) {
-    wchar_t filename[MAX_PATH] = {};
+    constexpr size_t kDialogPathBuf = 32768;
+    std::vector<wchar_t> filename(kDialogPathBuf, L'\0');
     if (!default_stem.empty()) {
-        wcsncpy_s(filename, default_stem.c_str(), _TRUNCATE);
+        wcsncpy_s(filename.data(), filename.size(), default_stem.c_str(), _TRUNCATE);
     }
 
     const wchar_t *def_ext = L"png";
@@ -586,12 +600,12 @@ bool prompt_export_image_path(HWND hwnd, int default_export_format, const std::w
         L"TGA Image (*.tga)\0*.tga\0"
         L"All Files (*.*)\0*.*\0";
     ofn.nFilterIndex = filter_index;
-    ofn.lpstrFile = filename;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFile = filename.data();
+    ofn.nMaxFile = static_cast<DWORD>(filename.size());
     ofn.lpstrDefExt = def_ext;
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     if (GetSaveFileNameW(&ofn)) {
-        out_path = filename;
+        out_path = filename.data();
         return true;
     }
     return false;
@@ -613,8 +627,7 @@ bool write_rgba_image_file(
     }
 
     // Write atomically via sibling temp file so a failed export never truncates an existing file.
-    fs::path tmp_p = p;
-    tmp_p += L"." + std::to_wstring(GetCurrentProcessId()) + L".export.tmp";
+    fs::path tmp_p = make_unique_export_tmp_path(p);
 
     std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return false;
@@ -651,7 +664,7 @@ bool write_rgba_image_file(
             static_cast<int>(width), static_cast<int>(height), 4, rgba
         );
     } else {
-        stbi_write_force_png_filter = 0;
+        stbi_write_force_png_filter = 1;
         ok = stbi_write_png_to_func(
             stb_stream_write_cb, &out,
             static_cast<int>(width), static_cast<int>(height), 4, rgba,
@@ -766,9 +779,78 @@ bool execute_export_texture(
         return false;
     }
 
+    const fs::path target_path(target);
+    const std::wstring target_ext = to_lower_wcopy(target_path.extension().wstring());
+    bool has_preserved_sldp = false;
+    DepthMapHeader preserved_hdr = {};
+    std::vector<float> preserved_depth;
+    if (target_ext == L".png") {
+        std::error_code ec;
+        if (fs::exists(target_path, ec) && !ec) {
+            std::ifstream prev_in(target_path, std::ios::binary | std::ios::ate);
+            if (prev_in.is_open()) {
+                const std::streamsize prev_sz = prev_in.tellg();
+                if (prev_sz > 0) {
+                    prev_in.seekg(0, std::ios::beg);
+                    std::vector<uint8_t> prev_bytes(static_cast<size_t>(prev_sz));
+                    if (prev_in.read(reinterpret_cast<char *>(prev_bytes.data()), prev_sz)) {
+                        std::string ext_err;
+                        has_preserved_sldp = depth_chunk::extract_sldp(
+                            prev_bytes.data(), prev_bytes.size(), preserved_hdr, preserved_depth, ext_err
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     if (!write_rgba_image_file(target, rgba.data(), w, h, jpeg_quality)) {
         out_error = L"Failed to write exported image: " + target;
         return false;
+    }
+
+    if (has_preserved_sldp && !preserved_depth.empty()) {
+        std::ifstream new_in(target_path, std::ios::binary | std::ios::ate);
+        if (new_in.is_open()) {
+            const std::streamsize new_sz = new_in.tellg();
+            if (new_sz > 0) {
+                new_in.seekg(0, std::ios::beg);
+                std::vector<uint8_t> new_bytes(static_cast<size_t>(new_sz));
+                if (new_in.read(reinterpret_cast<char *>(new_bytes.data()), new_sz)) {
+                    new_in.close();
+                    std::vector<uint8_t> spliced;
+                    std::string splice_err;
+                    if (depth_chunk::splice_sldp_bytes(
+                            new_bytes.data(), new_bytes.size(),
+                            preserved_hdr, preserved_depth.data(), preserved_depth.size(),
+                            spliced, splice_err) && !spliced.empty()) {
+                        std::error_code ec;
+                        const fs::path tmp_p = make_unique_export_tmp_path(target_path);
+                        std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
+                        if (out.is_open()) {
+                            out.write(reinterpret_cast<const char *>(spliced.data()), static_cast<std::streamsize>(spliced.size()));
+                            out.flush();
+                            const bool ok = out.good();
+                            out.close();
+                            if (!ok || !MoveFileExW(tmp_p.c_str(), target_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                                fs::remove(tmp_p, ec);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!in_out_export_path.empty() && in_out_export_path != target) {
+        std::error_code ec;
+        fs::path src_sidecar(in_out_export_path);
+        src_sidecar.replace_extension(L".sldepth");
+        fs::path dst_sidecar = target_path;
+        dst_sidecar.replace_extension(L".sldepth");
+        if (fs::exists(src_sidecar, ec) && !ec && !fs::exists(dst_sidecar, ec)) {
+            fs::copy_file(src_sidecar, dst_sidecar, fs::copy_options::none, ec);
+        }
     }
 
     in_out_export_path = target;
