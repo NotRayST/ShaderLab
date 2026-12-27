@@ -67,6 +67,105 @@ static std::wstring utf8_to_wide(const std::string &str) {
 
 namespace fs = std::filesystem;
 
+static bool read_png_sldp_chunk_wide(const fs::path &png_path, DepthMapHeader &out_hdr, std::vector<float> &out_depth) {
+    out_depth.clear();
+    std::memset(&out_hdr, 0, sizeof(out_hdr));
+    std::error_code ec;
+    if (png_path.empty() || !fs::exists(png_path, ec) || ec) return false;
+    std::ifstream in(png_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) return false;
+    const std::streamoff fsize = in.tellg();
+    if (fsize < 32) return false;
+    in.seekg(0, std::ios::beg);
+    uint8_t sig[8] = {};
+    if (!in.read(reinterpret_cast<char *>(sig), 8)) return false;
+    static constexpr uint8_t kPngSig[8] = { 0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A };
+    if (std::memcmp(sig, kPngSig, 8) != 0) return false;
+
+    std::streamoff off = 8;
+    while (off + 12 <= fsize) {
+        uint8_t hdr8[8] = {};
+        if (!in.read(reinterpret_cast<char *>(hdr8), 8)) return false;
+        const uint32_t len = (static_cast<uint32_t>(hdr8[0]) << 24) |
+                             (static_cast<uint32_t>(hdr8[1]) << 16) |
+                             (static_cast<uint32_t>(hdr8[2]) << 8)  |
+                             static_cast<uint32_t>(hdr8[3]);
+        if (static_cast<uint64_t>(off) + 12ull + static_cast<uint64_t>(len) > static_cast<uint64_t>(fsize)) {
+            return false;
+        }
+        if (std::memcmp(hdr8 + 4, "slDp", 4) == 0 && len >= sizeof(DepthMapHeader) && len <= 128u * 1024u * 1024u) {
+            static constexpr uint8_t kIend[12] = { 0,0,0,0, 'I','E','N','D', 0xAE,0x42,0x60,0x82 };
+            std::vector<uint8_t> mini_png(8u + 12u + len + 12u);
+            std::memcpy(mini_png.data(), kPngSig, 8);
+            std::memcpy(mini_png.data() + 8, hdr8, 8);
+            if (!in.read(reinterpret_cast<char *>(mini_png.data() + 16), static_cast<std::streamsize>(len + 4u))) {
+                return false;
+            }
+            std::memcpy(mini_png.data() + 20u + len, kIend, 12);
+            std::string err;
+            return depth_chunk::extract_sldp(mini_png.data(), mini_png.size(), out_hdr, out_depth, err);
+        }
+        if (std::memcmp(hdr8 + 4, "IEND", 4) == 0) break;
+        off += 12 + static_cast<std::streamoff>(len);
+        in.seekg(off, std::ios::beg);
+    }
+    return false;
+}
+
+static bool inject_sldp_wide(
+    const fs::path &png_path,
+    const DepthMapHeader &hdr,
+    const float *depth_floats,
+    size_t count,
+    std::string &out_err
+) {
+    if (png_path.empty() || !depth_floats || count == 0) {
+        out_err = "Invalid arguments for inject_sldp_wide";
+        return false;
+    }
+    std::ifstream in(png_path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+        out_err = "Cannot open PNG for slDp splice";
+        return false;
+    }
+    const std::streamoff fsize = in.tellg();
+    if (fsize < 32 || fsize > 1024LL * 1024LL * 1024LL) {
+        out_err = "Invalid PNG file size for slDp splice";
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> in_buf(static_cast<size_t>(fsize));
+    if (!in.read(reinterpret_cast<char *>(in_buf.data()), static_cast<std::streamsize>(fsize))) {
+        out_err = "Failed to read PNG bytes for slDp splice";
+        return false;
+    }
+    in.close();
+
+    std::vector<uint8_t> out_buf;
+    if (!depth_chunk::splice_sldp_bytes(in_buf.data(), in_buf.size(), hdr, depth_floats, count, out_buf, out_err)) {
+        return false;
+    }
+
+    fs::path tmp_p = png_path;
+    tmp_p += L".sldp.tmp";
+    std::ofstream out(tmp_p, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) {
+        out_err = "Cannot open temp file for slDp splice";
+        return false;
+    }
+    out.write(reinterpret_cast<const char *>(out_buf.data()), static_cast<std::streamsize>(out_buf.size()));
+    out.flush();
+    const bool write_ok = out.good();
+    out.close();
+    std::error_code ec;
+    if (!write_ok || !MoveFileExW(tmp_p.c_str(), png_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        fs::remove(tmp_p, ec);
+        out_err = "Failed to finalize PNG with slDp chunk";
+        return false;
+    }
+    return true;
+}
+
 static bool has_ascii_token_ci(const std::string &haystack_lower, const char *token_lower) {
     const size_t tlen = std::strlen(token_lower);
     if (tlen == 0 || haystack_lower.size() < tlen) return false;
@@ -3380,6 +3479,38 @@ static int run_app(int argc, wchar_t **argv) {
                 }
             }
 
+            const fs::path out_file_p(control_block->export_output_path);
+            std::wstring out_ext_w = out_file_p.extension().wstring();
+            std::transform(out_ext_w.begin(), out_ext_w.end(), out_ext_w.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+            const bool is_png_out = (out_ext_w == L".png");
+
+            bool has_dest_sldp = false;
+            DepthMapHeader dest_hdr = {};
+            std::vector<float> dest_depth;
+            if (is_png_out) {
+                has_dest_sldp = read_png_sldp_chunk_wide(out_file_p, dest_hdr, dest_depth);
+            }
+
+            bool has_src_sldp = false;
+            DepthMapHeader src_hdr = {};
+            std::vector<float> src_depth;
+            if (is_png_out) {
+                auto try_read_src_sldp = [&](const std::wstring &p_str) {
+                    if (has_src_sldp || p_str.empty()) return;
+                    fs::path sp(p_str);
+                    std::wstring sext = sp.extension().wstring();
+                    std::transform(sext.begin(), sext.end(), sext.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+                    if (sext == L".png") {
+                        has_src_sldp = read_png_sldp_chunk_wide(sp, src_hdr, src_depth);
+                    }
+                };
+                try_read_src_sldp(control_block->export_input_path);
+                if (!has_src_sldp && export_use_active_doc && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(app_documents.size())) {
+                    try_read_src_sldp(app_documents[active_doc_idx].file_path);
+                    try_read_src_sldp(app_documents[active_doc_idx].source_path);
+                }
+            }
+
             bool ok = false;
             if (!export_resized_swapchain) {
                 const bool is_identity_xform = !export_wysiwyg ||
@@ -3494,56 +3625,81 @@ static int run_app(int argc, wchar_t **argv) {
                 bool req_sidecar = (control_block->export_flags & EXPORT_FLAG_DEPTH_SIDECAR) != 0;
                 bool depth_write_ok = true;
                 std::string depth_err;
-                if ((req_embed || req_sidecar) && active_image.has_depth && !active_image.depth_pixels.empty()) {
-                    std::string out_utf8 = wide_to_utf8(control_block->export_output_path);
-                    std::string ext = std::filesystem::path(control_block->export_output_path).extension().string();
-                    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
-                    bool is_png = (ext == ".png");
-                    if (!is_png && req_embed) {
-                        req_sidecar = true; // non-PNG fallback
-                    }
-                    if (is_png && req_embed) {
+                if (!is_png_out && req_embed) {
+                    req_sidecar = true; // non-PNG fallback
+                }
+
+                if (is_png_out) {
+                    const bool has_live_pixels = !active_image.depth_pixels.empty() &&
+                        active_image.depth_width > 0 && active_image.depth_height > 0 &&
+                        active_image.depth_pixels.size() == static_cast<size_t>(active_image.depth_width) * active_image.depth_height;
+                    const bool should_embed_live = has_live_pixels && (req_embed || has_src_sldp);
+                    const bool should_embed_src = !should_embed_live && has_src_sldp && !src_depth.empty();
+                    const bool should_embed_dest = !should_embed_live && !should_embed_src && has_dest_sldp && !dest_depth.empty();
+
+                    if (should_embed_live) {
                         DepthMapHeader c_hdr = {};
                         c_hdr.magic = kDepthMagicSLD1;
                         c_hdr.version = kDepthVersion1;
-                        c_hdr.encoding = 0;
+                        c_hdr.encoding = has_src_sldp ? src_hdr.encoding : 0;
                         c_hdr.width = active_image.depth_width;
                         c_hdr.height = active_image.depth_height;
-                        c_hdr.flags = kDepthFlagValid;
-                        c_hdr.near_plane = 1.0f;
-                        c_hdr.far_plane = active_image.far_plane;
+                        c_hdr.flags = active_image.has_depth ? kDepthFlagValid : (has_src_sldp ? src_hdr.flags : 0u);
+                        c_hdr.near_plane = (has_src_sldp && src_hdr.near_plane > 0.0f) ? src_hdr.near_plane : 1.0f;
+                        c_hdr.far_plane = active_image.far_plane > 0.0f ? active_image.far_plane : (has_src_sldp && src_hdr.far_plane > 0.0f ? src_hdr.far_plane : 1000.0f);
                         c_hdr.raw_byte_size = static_cast<uint32_t>(active_image.depth_pixels.size() * sizeof(float));
-                        c_hdr.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch()).count());
-                        strcpy_s(c_hdr.game_name, "ShaderLab");
+                        c_hdr.timestamp = has_src_sldp
+                            ? src_hdr.timestamp
+                            : static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch()).count());
+                        if (has_src_sldp && src_hdr.game_name[0] != '\0') {
+                            memcpy(c_hdr.game_name, src_hdr.game_name, sizeof(c_hdr.game_name));
+                        } else {
+                            strcpy_s(c_hdr.game_name, "ShaderLab");
+                        }
                         std::string inj_err;
-                        if (!depth_chunk::inject_sldp(out_utf8, c_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), inj_err)) {
+                        if (!inject_sldp_wide(out_file_p, c_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), inj_err)) {
                             depth_write_ok = false;
                             depth_err = inj_err.empty() ? "Failed to embed depth chunk" : inj_err;
-                            host_log::error("Export", "inject_sldp failed: " + depth_err);
+                            host_log::error("Export", "inject_sldp_wide failed: " + depth_err);
+                        }
+                    } else if (should_embed_src) {
+                        std::string inj_err;
+                        if (!inject_sldp_wide(out_file_p, src_hdr, src_depth.data(), src_depth.size(), inj_err)) {
+                            depth_write_ok = false;
+                            depth_err = inj_err.empty() ? "Failed to preserve source slDp chunk" : inj_err;
+                            host_log::error("Export", "inject_sldp_wide(src) failed: " + depth_err);
+                        }
+                    } else if (should_embed_dest) {
+                        std::string inj_err;
+                        if (!inject_sldp_wide(out_file_p, dest_hdr, dest_depth.data(), dest_depth.size(), inj_err)) {
+                            depth_write_ok = false;
+                            depth_err = inj_err.empty() ? "Failed to preserve existing slDp chunk" : inj_err;
+                            host_log::error("Export", "inject_sldp_wide(dest) failed: " + depth_err);
                         }
                     }
-                    if (req_sidecar) {
-                        std::filesystem::path sidecar_p(control_block->export_output_path);
-                        sidecar_p.replace_extension(".sldepth");
-                        SidecarDepthHeader s_hdr = {};
-                        s_hdr.magic = kSidecarMagic;
-                        s_hdr.version = kSidecarVersion;
-                        s_hdr.encoding = 0;
-                        s_hdr.width = active_image.depth_width;
-                        s_hdr.height = active_image.depth_height;
-                        s_hdr.flags = kSidecarFlagValid;
-                        s_hdr.far_plane_used = active_image.far_plane;
-                        s_hdr.raw_byte_size = static_cast<uint32_t>(active_image.depth_pixels.size() * sizeof(float));
-                        s_hdr.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch()).count());
-                        strcpy_s(s_hdr.game_name, "ShaderLab");
-                        std::string side_err;
-                        if (!depth_file::write_sidecar(wide_to_utf8(sidecar_p.wstring().c_str()), s_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), side_err)) {
-                            depth_write_ok = false;
-                            if (depth_err.empty()) depth_err = side_err.empty() ? "Failed to write depth sidecar" : side_err;
-                            host_log::error("Export", "write_sidecar failed: " + side_err);
-                        }
+                }
+
+                if (depth_write_ok && req_sidecar && active_image.has_depth && !active_image.depth_pixels.empty()) {
+                    std::filesystem::path sidecar_p(control_block->export_output_path);
+                    sidecar_p.replace_extension(".sldepth");
+                    SidecarDepthHeader s_hdr = {};
+                    s_hdr.magic = kSidecarMagic;
+                    s_hdr.version = kSidecarVersion;
+                    s_hdr.encoding = 0;
+                    s_hdr.width = active_image.depth_width;
+                    s_hdr.height = active_image.depth_height;
+                    s_hdr.flags = kSidecarFlagValid;
+                    s_hdr.far_plane_used = active_image.far_plane;
+                    s_hdr.raw_byte_size = static_cast<uint32_t>(active_image.depth_pixels.size() * sizeof(float));
+                    s_hdr.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count());
+                    strcpy_s(s_hdr.game_name, "ShaderLab");
+                    std::string side_err;
+                    if (!depth_file::write_sidecar(wide_to_utf8(sidecar_p.wstring().c_str()), s_hdr, active_image.depth_pixels.data(), active_image.depth_pixels.size(), side_err)) {
+                        depth_write_ok = false;
+                        if (depth_err.empty()) depth_err = side_err.empty() ? "Failed to write depth sidecar" : side_err;
+                        host_log::error("Export", "write_sidecar failed: " + side_err);
                     }
                 }
                 if (!depth_write_ok) {
