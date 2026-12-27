@@ -20,9 +20,15 @@ namespace fs = std::filesystem;
 using str_utils::wide_to_utf8;
 using str_utils::utf8_to_wide;
 
+namespace {
+std::atomic<bool> g_erase_shutdown{ false };
+std::mutex g_erase_log_mutex;
+} // namespace
+
 EraseTool &EraseTool::get() { static EraseTool instance; return instance; }
 EraseTool::EraseTool() = default;
 EraseTool::~EraseTool() {
+    g_erase_shutdown.store(true);
     m_cancel_download.store(true);
     if (m_download_thread.joinable()) m_download_thread.join();
     stop_worker();
@@ -696,6 +702,7 @@ std::string EraseTool::get_model_name() const {
 }
 
 static bool run_cmd(const std::wstring &cmd, const std::wstring &dir, HANDLE in_h = nullptr, HANDLE out_h = nullptr, PROCESS_INFORMATION *out_pi = nullptr) {
+    if (g_erase_shutdown.load()) return false;
     STARTUPINFOW si = { sizeof(si) }; si.dwFlags = STARTF_USESHOWWINDOW | (in_h || out_h ? STARTF_USESTDHANDLES : 0);
     si.wShowWindow = SW_HIDE; si.hStdInput = in_h; si.hStdOutput = out_h; si.hStdError = out_h;
     PROCESS_INFORMATION pi = {}; std::vector<wchar_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
@@ -703,15 +710,29 @@ static bool run_cmd(const std::wstring &cmd, const std::wstring &dir, HANDLE in_
     if (!ok) return false;
     if (out_pi) *out_pi = pi;
     else {
-        DWORD wait_res = WaitForSingleObject(pi.hProcess, 120000);
+        DWORD elapsed = 0;
+        constexpr DWORD kTimeoutMs = 120000;
+        constexpr DWORD kStepMs = 100;
+        DWORD wait_res = WAIT_TIMEOUT;
+        while (elapsed < kTimeoutMs) {
+            wait_res = WaitForSingleObject(pi.hProcess, kStepMs);
+            if (wait_res != WAIT_TIMEOUT) break;
+            if (g_erase_shutdown.load()) {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 2000);
+                break;
+            }
+            elapsed += kStepMs;
+        }
         DWORD code = 1;
-        if (wait_res == WAIT_TIMEOUT) {
+        if (wait_res == WAIT_TIMEOUT || g_erase_shutdown.load()) {
             TerminateProcess(pi.hProcess, 1);
-        } else {
+            WaitForSingleObject(pi.hProcess, 2000);
+        } else if (wait_res == WAIT_OBJECT_0) {
             GetExitCodeProcess(pi.hProcess, &code);
         }
         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-        return code == 0 && wait_res == WAIT_OBJECT_0;
+        return code == 0 && wait_res == WAIT_OBJECT_0 && !g_erase_shutdown.load();
     }
     return true;
 }
@@ -753,8 +774,9 @@ bool EraseTool::prewarm_worker() {
             m_daemon_pi = pi; m_daemon_in = in_wr; m_daemon_out = out_rd;
         }
 
+        HANDLE local_out = out_rd;
         char buf[512]; DWORD br = 0; std::string line;
-        while (!m_daemon_stopping.load() && m_daemon_out && ReadFile(m_daemon_out, buf, sizeof(buf), &br, nullptr) && br > 0) {
+        while (!m_daemon_stopping.load() && local_out && ReadFile(local_out, buf, sizeof(buf), &br, nullptr) && br > 0) {
             for (DWORD i = 0; i < br; ++i) {
                 char ch = buf[i];
                 if (ch == '\n' || ch == '\r') {
@@ -828,15 +850,16 @@ void EraseTool::stop_worker() {
     if (proc) {
         if (WaitForSingleObject(proc, 500) == WAIT_TIMEOUT) {
             TerminateProcess(proc, 0);
+            WaitForSingleObject(proc, 2000);
         }
         CloseHandle(proc);
     }
     if (th) CloseHandle(th);
-    if (out_rd) CloseHandle(out_rd);
 
     if (m_daemon_thread.joinable() && m_daemon_thread.get_id() != std::this_thread::get_id()) {
         m_daemon_thread.join();
     }
+    if (out_rd) CloseHandle(out_rd);
     m_daemon_stopping = false;
 }
 
@@ -975,13 +998,19 @@ bool EraseTool::trigger_erase(const std::wstring &base_image_path, const std::ws
             }
 
             if (wrote) {
-                std::unique_lock<std::mutex> sl(m_status_mutex);
-                bool wait_ok = m_daemon_cv.wait_for(sl, std::chrono::seconds(120), [this] {
-                    return m_daemon_has_result || m_daemon_stopping.load();
-                });
-                if (wait_ok && m_daemon_result_line.find("[DONE]") != std::string::npos) {
-                    success = true;
-                } else if (!wait_ok) {
+                bool need_stop = false;
+                {
+                    std::unique_lock<std::mutex> sl(m_status_mutex);
+                    bool wait_ok = m_daemon_cv.wait_for(sl, std::chrono::seconds(120), [this] {
+                        return m_daemon_has_result || m_daemon_stopping.load();
+                    });
+                    if (wait_ok && m_daemon_result_line.find("[DONE]") != std::string::npos) {
+                        success = true;
+                    } else if (!wait_ok) {
+                        need_stop = true;
+                    }
+                }
+                if (need_stop) {
                     log(2, "LaMa daemon timed out after 120s; stopping daemon before fallback");
                     stop_worker();
                 }
@@ -1265,7 +1294,15 @@ void EraseTool::log(int severity, const std::string &msg) {
 
         wchar_t exe_path[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) > 0) {
+            std::lock_guard<std::mutex> file_lock(g_erase_log_mutex);
             fs::path log_file = fs::path(exe_path).parent_path() / "ShaderLabErase.log";
+            std::error_code ec;
+            if (fs::exists(log_file, ec) && !ec && fs::file_size(log_file, ec) > 2ULL * 1024ULL * 1024ULL) {
+                fs::path rot_file = fs::path(exe_path).parent_path() / "ShaderLabErase.log.1";
+                fs::remove(rot_file, ec);
+                ec.clear();
+                fs::rename(log_file, rot_file, ec);
+            }
             std::ofstream ofs(log_file, std::ios::out | std::ios::app);
             if (ofs.is_open()) {
                 ofs << line << "\n";
