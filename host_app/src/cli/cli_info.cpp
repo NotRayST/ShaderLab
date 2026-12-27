@@ -18,6 +18,40 @@ namespace fs = std::filesystem;
 using str_utils::wide_to_utf8;
 using str_utils::utf8_to_wide;
 
+static bool verify_png_integrity(const std::vector<uint8_t> &bytes, std::string &err) {
+    static constexpr uint8_t kPngSig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    if (bytes.size() < 20 || memcmp(bytes.data(), kPngSig, 8) != 0) {
+        err = "Invalid or truncated PNG signature";
+        return false;
+    }
+    size_t pos = 8;
+    bool saw_ihdr = false;
+    bool saw_idat = false;
+    while (pos + 12 <= bytes.size()) {
+        uint32_t len = (static_cast<uint32_t>(bytes[pos]) << 24) |
+                       (static_cast<uint32_t>(bytes[pos + 1]) << 16) |
+                       (static_cast<uint32_t>(bytes[pos + 2]) << 8) |
+                        static_cast<uint32_t>(bytes[pos + 3]);
+        const char *type = reinterpret_cast<const char *>(bytes.data() + pos + 4);
+        if (pos + 12ULL + static_cast<uint64_t>(len) > bytes.size()) {
+            err = "Truncated PNG chunk";
+            return false;
+        }
+        if (memcmp(type, "IHDR", 4) == 0) saw_ihdr = true;
+        else if (memcmp(type, "IDAT", 4) == 0) saw_idat = true;
+        else if (memcmp(type, "IEND", 4) == 0) {
+            if (!saw_ihdr || !saw_idat) {
+                err = "PNG missing IHDR or IDAT before IEND";
+                return false;
+            }
+            return true;
+        }
+        pos += 12ULL + static_cast<uint64_t>(len);
+    }
+    err = "Truncated PNG: missing IEND chunk";
+    return false;
+}
+
 int CliInfo::execute(const CliOptions &opts) {
     if (opts.input_path.empty()) {
         std::cerr << "Error: No input image specified for 'info' command.\n";
@@ -52,16 +86,32 @@ int CliInfo::execute(const CliOptions &opts) {
 
     if (ext == ".png") {
         std::ifstream in(opts.input_path, std::ios::binary | std::ios::ate);
-        if (in.is_open()) {
-            size_t size = in.tellg();
-            in.seekg(0, std::ios::beg);
-            std::vector<uint8_t> png_bytes(size);
-            in.read(reinterpret_cast<char*>(png_bytes.data()), size);
-            in.close();
-
-            std::string err;
-            has_embedded_depth = depth_chunk::extract_sldp(png_bytes.data(), png_bytes.size(), embed_hdr, embed_floats, err);
+        if (!in.is_open()) {
+            std::cerr << "Error: Failed to open PNG file: " << path_u8 << "\n";
+            return 1;
         }
+        std::streamoff raw_size = in.tellg();
+        if (raw_size <= 0) {
+            std::cerr << "Error: Truncated or empty PNG file: " << path_u8 << "\n";
+            return 1;
+        }
+        size_t size = static_cast<size_t>(raw_size);
+        in.seekg(0, std::ios::beg);
+        std::vector<uint8_t> png_bytes(size);
+        if (!in.read(reinterpret_cast<char*>(png_bytes.data()), size)) {
+            std::cerr << "Error: Failed to read complete PNG file: " << path_u8 << "\n";
+            return 1;
+        }
+        in.close();
+
+        std::string png_err;
+        if (!verify_png_integrity(png_bytes, png_err)) {
+            std::cerr << "Error: " << png_err << ": " << path_u8 << "\n";
+            return 1;
+        }
+
+        std::string err;
+        has_embedded_depth = depth_chunk::extract_sldp(png_bytes.data(), png_bytes.size(), embed_hdr, embed_floats, err);
     }
 
     bool has_sidecar = false;

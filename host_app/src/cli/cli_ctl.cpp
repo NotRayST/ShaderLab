@@ -102,6 +102,19 @@ static bool connect_to_host(IpcConnection &conn) {
     return true;
 }
 
+static bool parse_float_arg(const std::wstring &w, float &out) {
+    try {
+        std::string s = wide_to_utf8(w.c_str());
+        size_t pos = 0;
+        float v = std::stof(s, &pos);
+        if (pos == 0) return false;
+        out = v;
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 static bool dispatch_mailbox_command(
     SharedControlBlock *block,
     IpcCmd cmd,
@@ -111,6 +124,26 @@ static bool dispatch_mailbox_command(
     int timeout_ms = 4000)
 {
     if (!block) return false;
+
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, L"Local\\ShaderLabV_IPC_Mailbox_Mutex");
+    struct MutexGuard {
+        HANDLE h = nullptr;
+        bool locked = false;
+        ~MutexGuard() {
+            if (locked && h) ReleaseMutex(h);
+            if (h) CloseHandle(h);
+        }
+    } mtx_guard{hMutex, false};
+
+    if (hMutex) {
+        DWORD wait_ms = static_cast<DWORD>(timeout_ms > 0 ? timeout_ms : 4000);
+        DWORD wait_res = WaitForSingleObject(hMutex, wait_ms);
+        if (wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED) {
+            mtx_guard.locked = true;
+        } else {
+            return false;
+        }
+    }
 
     uint32_t req = block->mailbox.seq_request + 1;
     block->mailbox.cmd_id = static_cast<uint32_t>(cmd);
@@ -198,6 +231,7 @@ int CliCtl::execute(const CliOptions &opts) {
                       << "  \"version\": " << b->version << ",\n"
                       << "  \"heartbeat\": " << b->heartbeat << ",\n"
                       << "  \"addon_heartbeat\": " << b->addon_heartbeat << ",\n"
+                      << "  \"host_status\": \"" << json_escape(host_stat_u8) << "\",\n"
                       << "  \"image\": {\n"
                       << "    \"path\": \"" << json_escape(preview_u8) << "\",\n"
                       << "    \"width\": " << b->view_image_width << ",\n"
@@ -229,6 +263,7 @@ int CliCtl::execute(const CliOptions &opts) {
                       << "  },\n"
                       << "  \"export\": {\n"
                       << "    \"state\": \"" << export_state_name(b->export_state) << "\",\n"
+                      << "    \"error\": " << b->export_error << ",\n"
                       << "    \"frame_index\": " << b->export_frame_index << ",\n"
                       << "    \"settle_cap\": " << b->export_settle_frames << ",\n"
                       << "    \"last_delta\": " << b->export_last_delta << ",\n"
@@ -254,6 +289,9 @@ int CliCtl::execute(const CliOptions &opts) {
                       << (b->effects_compiling ? " [Compiling...]" : " [Ready]") << "\n"
                       << "Export:     " << export_state_name(b->export_state)
                       << " (Frame " << b->export_frame_index << "/" << b->export_settle_frames << ")\n";
+            if (!host_stat_u8.empty()) {
+                std::cout << "Status:     " << host_stat_u8 << "\n";
+            }
         }
         return 0;
     }
@@ -288,9 +326,13 @@ int CliCtl::execute(const CliOptions &opts) {
             std::cerr << "Error: Usage: ShaderLab.exe ctl mouse <x> <y> <act>\n";
             return 1;
         }
-        float x = std::stof(wide_to_utf8(opts.extra_args[1].c_str()));
-        float y = std::stof(wide_to_utf8(opts.extra_args[2].c_str()));
-        float act = std::stof(wide_to_utf8(opts.extra_args[3].c_str()));
+        float x = 0.0f, y = 0.0f, act = 0.0f;
+        if (!parse_float_arg(opts.extra_args[1], x) ||
+            !parse_float_arg(opts.extra_args[2], y) ||
+            !parse_float_arg(opts.extra_args[3], act)) {
+            std::cerr << "Error: Invalid numeric argument for 'mouse'.\n";
+            return 1;
+        }
         float vals[4] = { x, y, act, 0.0f };
         bool ok = dispatch_mailbox_command(b, IpcCmd::SimulateMouse, nullptr, vals, nullptr, 2000);
         return ok ? 0 : 1;
@@ -301,8 +343,12 @@ int CliCtl::execute(const CliOptions &opts) {
             std::cerr << "Error: Usage: ShaderLab.exe ctl click <x> <y>\n";
             return 1;
         }
-        float x = std::stof(wide_to_utf8(opts.extra_args[1].c_str()));
-        float y = std::stof(wide_to_utf8(opts.extra_args[2].c_str()));
+        float x = 0.0f, y = 0.0f;
+        if (!parse_float_arg(opts.extra_args[1], x) ||
+            !parse_float_arg(opts.extra_args[2], y)) {
+            std::cerr << "Error: Invalid numeric argument for 'click'.\n";
+            return 1;
+        }
         float vals[4] = { x, y, 1.0f, 0.0f };
         bool ok = dispatch_mailbox_command(b, IpcCmd::SimulateMouse, nullptr, vals, nullptr, 2000);
         return ok ? 0 : 1;
@@ -313,10 +359,14 @@ int CliCtl::execute(const CliOptions &opts) {
             std::cerr << "Error: Usage: ShaderLab.exe ctl drag <x1> <y1> <x2> <y2>\n";
             return 1;
         }
-        float x1 = std::stof(wide_to_utf8(opts.extra_args[1].c_str()));
-        float y1 = std::stof(wide_to_utf8(opts.extra_args[2].c_str()));
-        float x2 = std::stof(wide_to_utf8(opts.extra_args[3].c_str()));
-        float y2 = std::stof(wide_to_utf8(opts.extra_args[4].c_str()));
+        float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
+        if (!parse_float_arg(opts.extra_args[1], x1) ||
+            !parse_float_arg(opts.extra_args[2], y1) ||
+            !parse_float_arg(opts.extra_args[3], x2) ||
+            !parse_float_arg(opts.extra_args[4], y2)) {
+            std::cerr << "Error: Invalid numeric argument for 'drag'.\n";
+            return 1;
+        }
         float vals_down[4] = { x1, y1, 2.0f, 0.0f };
         dispatch_mailbox_command(b, IpcCmd::SimulateMouse, nullptr, vals_down, nullptr, 2000);
         float vals_move[4] = { x2, y2, 0.0f, 0.0f };
@@ -387,6 +437,23 @@ int CliCtl::execute(const CliOptions &opts) {
         std::string act_name = wide_to_utf8(opts.extra_args[1].c_str());
         std::transform(act_name.begin(), act_name.end(), act_name.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
 
+        if (act_name == "reset" || act_name == "reset-view" || act_name == "reset_view") {
+            float vals_zp[4] = { static_cast<float>(IpcAction::ResetZoomPan), 0.0f, 0.0f, 0.0f };
+            float vals_rot[4] = { static_cast<float>(IpcAction::ResetRotation), 0.0f, 0.0f, 0.0f };
+            bool ok1 = dispatch_mailbox_command(b, IpcCmd::TriggerAction, nullptr, vals_zp, nullptr, 2000);
+            bool ok2 = dispatch_mailbox_command(b, IpcCmd::TriggerAction, nullptr, vals_rot, nullptr, 2000);
+            bool ok = ok1 && ok2;
+            if (opts.json_output) {
+                std::cout << "{\n"
+                          << "  \"success\": " << (ok ? "true" : "false") << ",\n"
+                          << "  \"action\": \"" << json_escape(act_name) << "\"\n"
+                          << "}\n";
+            } else {
+                std::cout << (ok ? "[SUCCESS] " : "[FAILED] ") << "Executed action: " << act_name << "\n";
+            }
+            return ok ? 0 : 1;
+        }
+
         IpcAction act = IpcAction::ResetRotation;
         if (act_name == "reset-rotation" || act_name == "reset_rotation" || act_name == "rot-reset") act = IpcAction::ResetRotation;
         else if (act_name == "reset-zoom" || act_name == "reset_zoom" || act_name == "reset-pan" || act_name == "reset_zoom_pan") act = IpcAction::ResetZoomPan;
@@ -444,9 +511,20 @@ int CliCtl::execute(const CliOptions &opts) {
     }
 
     if (action == "export") {
-        std::wstring out_p = (opts.extra_args.size() >= 2) ? opts.extra_args[1] : opts.output_path;
+        bool wait_for_done = false;
+        std::wstring out_p = opts.output_path;
+        for (size_t i = 1; i < opts.extra_args.size(); ++i) {
+            const std::wstring &arg = opts.extra_args[i];
+            if (_wcsicmp(arg.c_str(), L"--wait") == 0 || _wcsicmp(arg.c_str(), L"-w") == 0) {
+                wait_for_done = true;
+            } else if (out_p.empty()) {
+                out_p = arg;
+            }
+        }
         if (out_p.empty()) out_p = L"rendered_export.png";
-        fs::path abs_out = fs::absolute(out_p);
+        std::error_code abs_ec;
+        fs::path abs_out = fs::absolute(out_p, abs_ec);
+        if (abs_ec) abs_out = out_p;
 
         float vals[4] = { static_cast<float>(opts.settle_frames), 0.0f, 0.0f, 0.0f };
         uint32_t flags = EXPORT_FLAG_WYSIWYG;
@@ -456,6 +534,41 @@ int CliCtl::execute(const CliOptions &opts) {
 
         bool ok = dispatch_mailbox_command(b, IpcCmd::TriggerExport, nullptr, vals, abs_out.wstring().c_str(), 3000);
         std::string resp = wide_to_utf8(b->mailbox.response_text);
+
+        if (ok && wait_for_done) {
+            bool saw_active = false;
+            auto wait_start = std::chrono::steady_clock::now();
+            const int max_wait_ms = (opts.settle_frames > 1200) ? (opts.settle_frames * 50) : 60000;
+            for (;;) {
+                ExportState st = b->export_state;
+                if (st == ExportState::Done) {
+                    ok = true;
+                    break;
+                }
+                if (st == ExportState::Failed) {
+                    ok = false;
+                    break;
+                }
+                if (st == ExportState::Requested || st == ExportState::Loading ||
+                    st == ExportState::Rendering || st == ExportState::Capturing) {
+                    saw_active = true;
+                }
+                auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - wait_start).count();
+                if (st == ExportState::Idle && (saw_active || elapsed_ms > 500)) {
+                    ok = (b->export_error == IPC_OK);
+                    break;
+                }
+                if (elapsed_ms > max_wait_ms) {
+                    ok = false;
+                    resp = "Export timed out waiting for completion";
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            std::string exp_stat = wide_to_utf8(b->export_status);
+            if (!exp_stat.empty()) resp = exp_stat;
+        }
 
         if (opts.json_output) {
             std::cout << "{\n"
@@ -503,6 +616,19 @@ int CliCtl::execute(const CliOptions &opts) {
             std::cout << (ok ? "[SUCCESS] " : "[FAILED] ") << resp << "\n";
         }
         return ok ? 0 : 1;
+    }
+
+    if (action == "reshade-toggle" || action == "reshade-reload" || action == "reshade-overlay" ||
+        action == "reshade-technique" || action == "reshade-uniform" || action == "reshade-preset") {
+        if (b->addon_heartbeat == 0) {
+            const char *msg = "ReShade add-on is not active in the running standalone ShaderLab host (IpcCmd::Reshade* unsupported without dxgi.dll / ShaderLab.addon).";
+            if (opts.json_output) {
+                std::cout << "{\n  \"success\": false,\n  \"error\": \"" << json_escape(msg) << "\"\n}\n";
+            } else {
+                std::cerr << "[FAILED] " << msg << "\n";
+            }
+            return 1;
+        }
     }
 
     if (action == "reshade-toggle") {
