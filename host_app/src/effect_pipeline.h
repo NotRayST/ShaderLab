@@ -43,6 +43,7 @@ public:
     bool has_runtime(const std::string &effect_key) const;
     void enqueue_precompile(const std::filesystem::path &path, uint32_t width, uint32_t height, bool high_priority = false);
     void clear_external_runtimes();
+    void invalidate_cache();
     void advance_frame(float frametime_sec);
     std::string get_compile_error(const std::string &effect_key) const;
 
@@ -106,6 +107,7 @@ private:
     struct PingPongPair {
         uint32_t w = 0;
         uint32_t h = 0;
+        uint64_t last_used_tick = 0;
         ComPtr<ID3D11Texture2D> tex_a;
         ComPtr<ID3D11RenderTargetView> rtv_a;
         ComPtr<ID3D11ShaderResourceView> srv_a;
@@ -114,6 +116,7 @@ private:
         ComPtr<ID3D11ShaderResourceView> srv_b;
     };
     std::unordered_map<uint64_t, PingPongPair> m_rt_pool;
+    uint64_t m_rt_pool_tick = 0;
 
     uint32_t m_target_w = 0;
     uint32_t m_target_h = 0;
@@ -147,6 +150,7 @@ private:
     };
     struct CompileResult {
         std::string key;
+        std::filesystem::path path;
         std::unique_ptr<shaderlab::CompiledEffectRuntime> runtime;
         std::string error;
         uint64_t generation = 0;
@@ -179,4 +183,12 @@ private:
     float m_elapsed_timer_ms = 0.0f;
     bool m_frame_advanced_this_tick = false;
     bool m_initialized = false;
+
+    bool m_cache_valid = false;
+    uint64_t m_cached_chain_hash = 0;
+    uint32_t m_cached_w = 0;
+    uint32_t m_cached_h = 0;
+    ID3D11ShaderResourceView *m_cached_input_srv = nullptr;
+    ID3D11ShaderResourceView *m_cached_depth_srv = nullptr;
+    ID3D11ShaderResourceView *m_cached_output_srv = nullptr;
 };
