@@ -23,7 +23,12 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
     if (ImGui::Begin("##BottomStatusBar", nullptr, kFlags)) {
         ImGui::AlignTextToFramePadding();
 
-        const float btn_area_w = 138.0f;
+        const ImGuiStyle &style = ImGui::GetStyle();
+        const float btn_gap = 4.0f * gui.get_dpi_scale();
+        const float fit_w = ImGui::CalcTextSize("Fit").x + style.FramePadding.x * 2.0f;
+        const float p100_w = ImGui::CalcTextSize("100%").x + style.FramePadding.x * 2.0f;
+        const float p200_w = ImGui::CalcTextSize("200%").x + style.FramePadding.x * 2.0f;
+        const float btn_area_w = fit_w + p100_w + p200_w + btn_gap * 2.0f + style.WindowPadding.x;
         const float win_x = ImGui::GetWindowPos().x;
         const float win_w = ImGui::GetWindowWidth();
         const float left_clip_max_x = win_x + (std::max)(10.0f, win_w - btn_area_w - 6.0f);
@@ -120,10 +125,10 @@ void render_bottom_status_bar(GuiManager &gui, float top_offset, float width, fl
 
         if (ImGui::SmallButton("Fit")) gui.m_req_fit_view = true;
         gui.register_dom_last_item("status_btn_fit", "Fit", "button", false, true);
-        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::SameLine(0.0f, btn_gap);
         if (ImGui::SmallButton("100%")) gui.m_req_100_view = true;
         gui.register_dom_last_item("status_btn_100", "100%", "button", false, true);
-        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::SameLine(0.0f, btn_gap);
         if (ImGui::SmallButton("200%")) gui.m_req_200_view = true;
         gui.register_dom_last_item("status_btn_200", "200%", "button", false, true);
     }

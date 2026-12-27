@@ -96,15 +96,16 @@ public:
     bool want_capture_mouse() const;
     bool want_capture_keyboard() const;
 
+    float get_dpi_scale() const { return m_dpi_scale; }
     float get_left_panel_width(uint32_t screen_w) const;
     float get_right_panel_width(uint32_t screen_w) const;
     float get_menu_bar_height() const;
-    float get_toolbar_width() const { return 36.0f; }
-    float get_tab_bar_height() const { return 30.0f; }
+    float get_toolbar_width() const { return 36.0f * m_dpi_scale; }
+    float get_tab_bar_height() const { return 30.0f * m_dpi_scale; }
     float get_context_bar_height() const { return 0.0f; }
     // Combined top chrome below the menu bar (Document Tab Bar + Tool Options Context Bar)
     float get_tool_options_height() const { return get_tab_bar_height() + get_context_bar_height(); }
-    float get_status_bar_height() const { return 24.0f; }
+    float get_status_bar_height() const { return 24.0f * m_dpi_scale; }
 
     float get_right_split_ratio() const { return m_right_split_ratio; }
     void set_right_split_ratio(float ratio) { m_right_split_ratio = std::clamp(ratio, 0.20f, 0.80f); }
@@ -483,6 +484,9 @@ public:
     bool click_dom_element(const std::string &id_or_label);
 
     void set_tabs(const std::vector<DocumentTab> &tabs, int active_index) {
+        if (active_index != m_active_tab) {
+            m_synced_layer_fx_id = 0;
+        }
         m_tabs = tabs;
         m_active_tab = active_index;
     }
@@ -490,6 +494,7 @@ public:
     void select_tab(int index) {
         m_programmatic_select_tab = index;
         m_active_tab = index;
+        m_synced_layer_fx_id = 0;
     }
 
     int get_active_tab() const { return m_active_tab; }
@@ -513,6 +518,7 @@ public:
         if (m_req_switch_tab < 0) return false;
         out_tab_idx = m_req_switch_tab;
         m_req_switch_tab = -1;
+        m_synced_layer_fx_id = 0;
         return true;
     }
 
@@ -610,6 +616,12 @@ public:
         out_path = m_add_shader_path;
         return true;
     }
+    bool pop_layer_dom_action(std::string &out_action) {
+        if (m_req_layer_dom_action.empty()) return false;
+        out_action = std::move(m_req_layer_dom_action);
+        m_req_layer_dom_action.clear();
+        return true;
+    }
     void simulate_canvas_mouse(float x, float y, int act);
 
     HWND get_hwnd() const { return m_hwnd; }
@@ -692,6 +704,7 @@ private:
     ID3D11Device *m_device = nullptr;
     ID3D11DeviceContext *m_context = nullptr;
     bool m_initialized = false;
+    float m_dpi_scale = 1.0f;
 
     float m_left_panel_width = 280.0f;
     float m_right_panel_width = 340.0f;
@@ -836,6 +849,7 @@ private:
     int m_selected_layer_effect_idx = 0;
     bool m_layer_effects_dirty = false;
     uint32_t m_synced_layer_fx_id = 0;
+    std::string m_req_layer_dom_action;
     char m_search_buffer[128] = {};
     char m_param_search_buffer[128] = {};
     bool m_inspector_show_errors = false;

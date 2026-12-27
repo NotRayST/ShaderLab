@@ -135,6 +135,53 @@ bool render_layers_panel(
 
     DocumentLayer *active = stack.active_layer();
     bool has_active = (active != nullptr);
+    bool can_up = has_active && (stack.active_index < static_cast<int>(stack.layers.size()) - 1);
+    bool can_down = has_active && (stack.active_index > 0);
+    bool can_merge = has_active && (stack.active_index > 0) &&
+                     !stack.layers[static_cast<size_t>(stack.active_index - 1)].lock_pixels;
+    bool can_del = has_active;
+
+    std::string dom_action;
+    if (gui.pop_layer_dom_action(dom_action)) {
+        if (dom_action == "layers_btn_new") {
+            gui.notify_before_edit("New Layer");
+            if (stack.add_empty_layer("", device) >= 0) changed = true;
+        } else if (dom_action == "layers_btn_import") {
+            if (callbacks && callbacks->on_import_clicked) {
+                callbacks->on_import_clicked();
+            } else {
+                HWND owner = callbacks ? callbacks->owner_hwnd : nullptr;
+                std::wstring chosen;
+                const wchar_t *filter = L"Image Files\0*.png;*.jpg;*.jpeg;*.bmp;*.tga;*.webp\0All Files\0*.*\0";
+                if (open_file_dialog(owner, filter, chosen)) {
+                    gui.notify_before_edit("Import Image Layer");
+                    if (stack.import_image_layer(chosen, device) >= 0) changed = true;
+                }
+            }
+        } else if (dom_action == "layers_btn_dup" && has_active) {
+            gui.notify_before_edit("Duplicate Layer");
+            if (stack.duplicate_active_layer(device) >= 0) changed = true;
+        } else if (dom_action == "layers_btn_merge" && can_merge) {
+            gui.notify_before_edit("Merge Layer");
+            if (stack.merge_down(device, context, compositor)) changed = true;
+        } else if (dom_action == "layers_btn_del" && can_del) {
+            gui.notify_before_edit("Delete Layer");
+            if (stack.delete_active_layer(device)) changed = true;
+        } else if (dom_action == "layers_btn_up" && can_up) {
+            gui.notify_before_edit("Move Layer Up");
+            if (stack.move_layer_up(stack.active_index)) changed = true;
+        } else if (dom_action == "layers_btn_down" && can_down) {
+            gui.notify_before_edit("Move Layer Down");
+            if (stack.move_layer_down(stack.active_index)) changed = true;
+        }
+        active = stack.active_layer();
+        has_active = (active != nullptr);
+        can_up = has_active && (stack.active_index < static_cast<int>(stack.layers.size()) - 1);
+        can_down = has_active && (stack.active_index > 0);
+        can_merge = has_active && (stack.active_index > 0) &&
+                    !stack.layers[static_cast<size_t>(stack.active_index - 1)].lock_pixels;
+        can_del = has_active;
+    }
 
     // Header row: title + Up / Down reorder buttons
     ImGui::AlignTextToFramePadding();
@@ -142,14 +189,17 @@ bool render_layers_panel(
     ImGui::SameLine();
     ImGui::TextDisabled("(%zu)", stack.layers.size());
 
-    ImGui::SameLine();
-    float right_edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
-    float reorder_btn_w = 44.0f;
-    float reorder_start_x = (std::max)(ImGui::GetCursorPosX(), right_edge - (reorder_btn_w * 2.0f + style.ItemSpacing.x));
-    ImGui::SetCursorPosX(reorder_start_x);
-
-    bool can_up = has_active && (stack.active_index < static_cast<int>(stack.layers.size()) - 1);
-    bool can_down = has_active && (stack.active_index > 0);
+    float reorder_btn_w = (std::max)(36.0f, ImGui::CalcTextSize("Down").x + style.FramePadding.x * 2.0f);
+    float reorder_total_w = reorder_btn_w * 2.0f + style.ItemSpacing.x;
+    float right_avail = ImGui::GetWindowContentRegionMax().x - (ImGui::GetCursorPosX() + ImGui::CalcTextSize("Layers (999)").x + style.ItemSpacing.x);
+    if (right_avail >= reorder_total_w) {
+        ImGui::SameLine();
+        float right_edge = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        float reorder_start_x = (std::max)(ImGui::GetCursorPosX(), right_edge - reorder_total_w);
+        ImGui::SetCursorPosX(reorder_start_x);
+    } else {
+        reorder_btn_w = (std::max)(34.0f, (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f);
+    }
 
     ImGui::BeginDisabled(!can_up);
     if (ImGui::Button("Up##layer_up", ImVec2(reorder_btn_w, 0.0f))) {
@@ -459,8 +509,6 @@ bool render_layers_panel(
     ImGui::EndDisabled();
     gui.register_dom_last_item("layers_btn_dup", "Duplicate Layer", "button", false, has_active);
 
-    bool can_merge = has_active && (stack.active_index > 0) &&
-                     !stack.layers[static_cast<size_t>(stack.active_index - 1)].lock_pixels;
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_merge);
     if (ImGui::Button(compact_btns ? "Mrg##lbtn_merge" : "Merge##lbtn_merge", ImVec2(btn_w, 0.0f))) {
@@ -473,7 +521,6 @@ bool render_layers_panel(
     ImGui::EndDisabled();
     gui.register_dom_last_item("layers_btn_merge", "Merge Down", "button", false, can_merge);
 
-    bool can_del = has_active;
     ImGui::SameLine();
     ImGui::BeginDisabled(!can_del);
     if (ImGui::Button("Del##lbtn_del", ImVec2(btn_w, 0.0f))) {
