@@ -6,7 +6,10 @@
 #include <string>
 #include <iostream>
 #include <filesystem>
+#include <climits>
+#include <new>
 
+#define STBI_WINDOWS_UTF8
 #define STB_IMAGE_IMPLEMENTATION
 #include "../../third_party/stb/stb_image.h"
 
@@ -32,14 +35,22 @@ bool ImageLoader::load_from_file(ID3D11Device *device, const wchar_t *path, Load
     __int64 file_size = _ftelli64(f);
     _fseeki64(f, 0, SEEK_SET);
 
-    if (file_size <= 0 || file_size > 2LL * 1024LL * 1024LL * 1024LL) {
+    if (file_size <= 0 || file_size > static_cast<__int64>(INT_MAX)) {
         fclose(f);
         out_image.error_code = IPC_ERR_LOAD_FAILED;
         out_image.error_msg = (file_size <= 0) ? (L"File is empty: " + std::wstring(path)) : (L"File exceeds 2 GB limit: " + std::wstring(path));
         return false;
     }
 
-    std::vector<uint8_t> buffer(static_cast<size_t>(file_size));
+    std::vector<uint8_t> buffer;
+    try {
+        buffer.resize(static_cast<size_t>(file_size));
+    } catch (const std::bad_alloc &) {
+        fclose(f);
+        out_image.error_code = IPC_ERR_LOAD_FAILED;
+        out_image.error_msg = L"Out of memory reading file: " + std::wstring(path);
+        return false;
+    }
     size_t read_bytes = fread(buffer.data(), 1, static_cast<size_t>(file_size), f);
     fclose(f);
 
@@ -47,6 +58,20 @@ bool ImageLoader::load_from_file(ID3D11Device *device, const wchar_t *path, Load
         out_image.error_code = IPC_ERR_LOAD_FAILED;
         out_image.error_msg = L"Failed to read complete file content";
         return false;
+    }
+
+    int info_w = 0, info_h = 0, info_comp = 0;
+    if (stbi_info_from_memory(buffer.data(), static_cast<int>(buffer.size()), &info_w, &info_h, &info_comp)) {
+        if (info_w <= 0 || info_h <= 0) {
+            out_image.error_code = IPC_ERR_LOAD_FAILED;
+            out_image.error_msg = L"Invalid image dimensions";
+            return false;
+        }
+        if (info_w > 16384 || info_h > 16384) {
+            out_image.error_code = IPC_ERR_IMAGE_TOO_LARGE;
+            out_image.error_msg = L"Image dimensions (" + std::to_wstring(info_w) + L"x" + std::to_wstring(info_h) + L") exceed D3D11 limit (16384)";
+            return false;
+        }
     }
 
     int w = 0, h = 0, comp = 0;
@@ -254,7 +279,13 @@ bool ImageLoader::load_from_file(ID3D11Device *device, const wchar_t *path, Load
                 out_image.depth_width = depth_w;
                 out_image.depth_height = depth_h;
                 out_image.depth_pixels = std::move(linear_floats);
+            } else {
+                std::wcerr << L"[ImageLoader] Warning: failed to create depth ShaderResourceView (hr=0x"
+                           << std::hex << static_cast<unsigned long>(dhr) << std::dec << L")\n";
             }
+        } else {
+            std::wcerr << L"[ImageLoader] Warning: failed to create depth Texture2D (hr=0x"
+                       << std::hex << static_cast<unsigned long>(dhr) << std::dec << L")\n";
         }
     }
 
