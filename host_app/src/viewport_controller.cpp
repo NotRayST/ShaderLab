@@ -420,6 +420,10 @@ bool ViewportController::handle_input(
             return true;
         }
 
+        if (!alt_down && m_hand_tool_active) {
+            return false;
+        }
+
         if (m_lock_rotate) {
             m_is_rotate_locked_attempt = true;
             return true;
